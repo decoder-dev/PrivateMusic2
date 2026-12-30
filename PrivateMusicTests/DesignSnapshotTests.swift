@@ -34,6 +34,15 @@ final class DesignSnapshotTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(searchModel.state, .results)
+        searchModel.submitAlbums { _, _, _ in
+            throw APIError.server(code: 15, message: "Mock album failure")
+        }
+        searchModel.submitPlaylists { _, _, _ in MusicPage(items: [], totalCount: 0, nextOffset: 500) }
+        for _ in 0..<200 where searchModel.isLoadingAlbums || searchModel.isLoadingPlaylists {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(searchModel.presentation(for: .albums).errorMessage)
+        XCTAssertTrue(searchModel.presentation(for: .playlists).canLoadMore)
         let lyricSearchModel = SearchViewModel(defaults: defaults, debounceDuration: .zero)
         lyricSearchModel.query = "окне"
         lyricSearchModel.submit { _, _, _ in MusicPage(items: [], totalCount: 0, nextOffset: nil) }
@@ -323,6 +332,14 @@ final class DesignSnapshotTests: XCTestCase {
         capture(NavigationStack { SearchView(isActive: false, model: searchModel) },
                 name: "search-results-compact", width: 320, height: 560,
                 environment: environment, settings: settings)
+        capture(NavigationStack {
+            SearchView(isActive: false, model: searchModel, initialScope: .albums)
+        }.dynamicTypeSize(.accessibility3), name: "search-album-error-accessibility",
+                width: 320, height: 560, environment: environment, settings: settings)
+        capture(NavigationStack {
+            SearchView(isActive: false, model: searchModel, initialScope: .playlists)
+        }, name: "search-playlist-continuation-compact",
+                width: 320, height: 560, environment: environment, settings: settings)
         capture(PlayerView(), name: "player-compact", width: 320, height: 700,
                 environment: environment, settings: settings)
         capture(actionsPreview(track).dynamicTypeSize(.accessibility3), name: "track-actions-accessibility",

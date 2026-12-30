@@ -1046,3 +1046,5 @@
 "local_audio.unplayable" = "Файл не содержит доступного для воспроизведения аудио.";
 "local_audio.import_failed" = "Не удалось импортировать «%@»: %@";
 "local_audio.unknown_artist" = "Неизвестный исполнитель";
+"search.no_matches_yet" = "Пока нет совпадений";
+"search.continue_hint" = "Можно проверить ещё результаты. Продолжите поиск.";

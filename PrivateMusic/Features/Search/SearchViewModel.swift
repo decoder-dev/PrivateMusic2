@@ -1,5 +1,40 @@
 import Foundation
 
+enum SearchScope: String, CaseIterable {
+    case tracks = "library.tracks"
+    case artists = "artists"
+    case albums = "library.albums"
+    case playlists = "library.playlists"
+
+    var title: String { L10n.text(rawValue) }
+
+    var emptyTitle: String {
+        switch self {
+        case .tracks: "no_tracks_found"
+        case .artists: "no_artists_found"
+        case .albums: "no_albums_found"
+        case .playlists: "no_playlists_found"
+        }
+    }
+
+    var emptyIcon: String {
+        switch self {
+        case .tracks: "music.note"
+        case .artists: "person.wave.2"
+        case .albums: "square.stack"
+        case .playlists: "rectangle.stack"
+        }
+    }
+
+    var errorTitle: String {
+        switch self {
+        case .tracks, .artists: "search_error"
+        case .albums: "album_search_failed"
+        case .playlists: "playlist_search_failed"
+        }
+    }
+}
+
 enum SearchViewState: Equatable {
     case idle
     case needsMoreCharacters
@@ -7,6 +42,17 @@ enum SearchViewState: Equatable {
     case results
     case empty
     case failure(String)
+}
+
+/// One selected category, rather than an aggregate across hidden requests.
+/// The view can keep data from other categories without displaying their errors.
+struct SearchScopePresentation {
+    let state: SearchViewState
+    var isLoading = false
+    var canLoadMore = false
+    var errorMessage: String? = nil
+    var offersVPNHelp = false
+    var retryLoadsNextPage = false
 }
 
 @MainActor
@@ -33,13 +79,25 @@ final class SearchViewModel {
     private(set) var isLoadingPlaylists = false
     private(set) var isLoadingMorePlaylists = false
     var albumErrorMessage: String? {
-        didSet { if albumErrorMessage == nil { albumOffersVPNHelp = false } }
+        didSet {
+            if albumErrorMessage == nil {
+                albumOffersVPNHelp = false
+                albumPaginationFailed = false
+            }
+        }
     }
     private(set) var albumOffersVPNHelp = false
+    private var albumPaginationFailed = false
     var playlistErrorMessage: String? {
-        didSet { if playlistErrorMessage == nil { playlistOffersVPNHelp = false } }
+        didSet {
+            if playlistErrorMessage == nil {
+                playlistOffersVPNHelp = false
+                playlistPaginationFailed = false
+            }
+        }
     }
     private(set) var playlistOffersVPNHelp = false
+    private var playlistPaginationFailed = false
     private(set) var recentQueries: [String]
     private(set) var errorMessage: String? {
         didSet { if errorMessage == nil { trackOffersVPNHelp = false } }
@@ -82,6 +140,7 @@ final class SearchViewModel {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Aggregate state for existing model tests and diagnostics; rendered categories use presentation(for:).
     var state: SearchViewState {
         if normalizedQuery.isEmpty {
             return .idle
@@ -108,6 +167,72 @@ final class SearchViewModel {
             return .empty
         }
         return .idle
+    }
+
+    func presentation(for scope: SearchScope) -> SearchScopePresentation {
+        let query = normalizedQuery
+        guard !query.isEmpty else { return SearchScopePresentation(state: .idle) }
+        guard query.count >= Self.minimumQueryLength else {
+            return SearchScopePresentation(state: .needsMoreCharacters)
+        }
+
+        let resolvedQuery: String
+        let hasMatches: Bool
+        let loading: Bool
+        let offset: Int?
+        let error: String?
+        let vpn: Bool
+        let paginationFailed: Bool
+        switch scope {
+        case .tracks, .artists:
+            resolvedQuery = activeQuery
+            hasMatches = scope == .tracks ? !tracks.isEmpty : !artists.isEmpty
+            loading = isLoading || isLoadingMore
+            offset = nextOffset
+            error = errorMessage ?? paginationErrorMessage
+            vpn = errorMessage != nil ? trackOffersVPNHelp : paginationOffersVPNHelp
+            paginationFailed = errorMessage == nil && paginationErrorMessage != nil
+        case .albums:
+            resolvedQuery = activeAlbumQuery
+            hasMatches = !albums.isEmpty
+            loading = isLoadingAlbums || isLoadingMoreAlbums
+            offset = albumNextOffset
+            error = albumErrorMessage
+            vpn = albumOffersVPNHelp
+            paginationFailed = albumPaginationFailed
+        case .playlists:
+            resolvedQuery = activePlaylistQuery
+            hasMatches = !playlists.isEmpty
+            loading = isLoadingPlaylists || isLoadingMorePlaylists
+            offset = playlistNextOffset
+            error = playlistErrorMessage
+            vpn = playlistOffersVPNHelp
+            paginationFailed = playlistPaginationFailed
+        }
+
+        // A newly typed query can reach the view before onChange starts its
+        // network request. Never show another query's results or error.
+        guard resolvedQuery == query else {
+            return SearchScopePresentation(state: loading ? .loading : .idle, isLoading: loading)
+        }
+        let state: SearchViewState
+        if hasMatches {
+            state = .results
+        } else if loading {
+            state = .loading
+        } else if let error {
+            state = .failure(error)
+        } else {
+            state = .empty
+        }
+        return SearchScopePresentation(
+            state: state,
+            isLoading: loading,
+            canLoadMore: offset != nil,
+            errorMessage: error,
+            offersVPNHelp: error != nil && vpn,
+            retryLoadsNextPage: error != nil && paginationFailed
+        )
     }
 
     var failureOffersVPNHelp: Bool {
@@ -164,11 +289,11 @@ final class SearchViewModel {
 
     /// Flipping scopes must not throw away pages the user already loaded.
     var needsAlbumSearch: Bool {
-        normalizedQuery != activeAlbumQuery || albumErrorMessage != nil
+        !isLoadingAlbums && !isLoadingMoreAlbums && normalizedQuery != activeAlbumQuery
     }
 
     var needsPlaylistSearch: Bool {
-        normalizedQuery != activePlaylistQuery || playlistErrorMessage != nil
+        !isLoadingPlaylists && !isLoadingMorePlaylists && normalizedQuery != activePlaylistQuery
     }
 
     func submitPlaylists(operation: @escaping PlaylistSearchOperation) {
@@ -198,6 +323,11 @@ final class SearchViewModel {
         }
         isLoadingAlbums = true
         albumSearchTask = Task {
+            defer {
+                if revision == albumSearchRevision {
+                    isLoadingAlbums = false
+                }
+            }
             do {
                 try await Task.sleep(for: delay)
                 let page = try await operation(requestedQuery, 0, 50)
@@ -207,16 +337,12 @@ final class SearchViewModel {
                 albumNextOffset = page.nextOffset
                 activeAlbumQuery = requestedQuery
                 albumErrorMessage = nil
-            } catch is CancellationError {
-                return
             } catch {
-                guard revision == albumSearchRevision else { return }
+                guard revision == albumSearchRevision, !Self.isCancellation(error),
+                      !Task.isCancelled else { return }
                 activeAlbumQuery = requestedQuery
                 albumErrorMessage = error.localizedDescription
                 albumOffersVPNHelp = VPNHelpPolicy.shouldOfferHelp(for: error)
-            }
-            if revision == albumSearchRevision {
-                isLoadingAlbums = false
             }
         }
     }
@@ -229,7 +355,12 @@ final class SearchViewModel {
               let offset = albumNextOffset else { return }
         isLoadingMoreAlbums = true
         let revision = albumSearchRevision
-        defer { isLoadingMoreAlbums = false }
+        albumErrorMessage = nil
+        defer {
+            if revision == albumSearchRevision {
+                isLoadingMoreAlbums = false
+            }
+        }
         do {
             let page = try await operation(requestedQuery, offset, 50)
             guard revision == albumSearchRevision,
@@ -247,8 +378,9 @@ final class SearchViewModel {
             albumErrorMessage = nil
         } catch {
             guard revision == albumSearchRevision,
-                  !Self.isCancellation(error) else { return }
+                  !Task.isCancelled, !Self.isCancellation(error) else { return }
             albumErrorMessage = error.localizedDescription
+            albumPaginationFailed = true
             albumOffersVPNHelp = VPNHelpPolicy.shouldOfferHelp(for: error)
         }
     }
@@ -276,6 +408,11 @@ final class SearchViewModel {
         }
         isLoadingPlaylists = true
         playlistSearchTask = Task {
+            defer {
+                if revision == playlistSearchRevision {
+                    isLoadingPlaylists = false
+                }
+            }
             do {
                 try await Task.sleep(for: delay)
                 let page = try await operation(requestedQuery, 0, 100)
@@ -288,16 +425,12 @@ final class SearchViewModel {
                     record(requestedQuery)
                 }
                 playlistErrorMessage = nil
-            } catch is CancellationError {
-                return
             } catch {
-                guard revision == playlistSearchRevision else { return }
+                guard revision == playlistSearchRevision, !Self.isCancellation(error),
+                      !Task.isCancelled else { return }
                 activePlaylistQuery = requestedQuery
                 playlistErrorMessage = error.localizedDescription
                 playlistOffersVPNHelp = VPNHelpPolicy.shouldOfferHelp(for: error)
-            }
-            if revision == playlistSearchRevision {
-                isLoadingPlaylists = false
             }
         }
     }
@@ -310,7 +443,12 @@ final class SearchViewModel {
               let offset = playlistNextOffset else { return }
         isLoadingMorePlaylists = true
         let revision = playlistSearchRevision
-        defer { isLoadingMorePlaylists = false }
+        playlistErrorMessage = nil
+        defer {
+            if revision == playlistSearchRevision {
+                isLoadingMorePlaylists = false
+            }
+        }
         do {
             let page = try await operation(requestedQuery, offset, 100)
             guard revision == playlistSearchRevision,
@@ -328,8 +466,9 @@ final class SearchViewModel {
             playlistErrorMessage = nil
         } catch {
             guard revision == playlistSearchRevision,
-                  !Self.isCancellation(error) else { return }
+                  !Task.isCancelled, !Self.isCancellation(error) else { return }
             playlistErrorMessage = error.localizedDescription
+            playlistPaginationFailed = true
             playlistOffersVPNHelp = VPNHelpPolicy.shouldOfferHelp(for: error)
         }
     }

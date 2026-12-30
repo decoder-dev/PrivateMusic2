@@ -16,3 +16,5 @@
 "now_playing_row" = "Now playing";
 "play_from_queue" = "Play this track";
 "spoken_metadata_0_1" = "%@, %@";
+"showing_last_known_track" = "Last known track and position";
+"duration_unavailable" = "Duration unavailable";

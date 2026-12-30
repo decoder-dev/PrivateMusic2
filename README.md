@@ -71,6 +71,7 @@ Watch → «Основные» → «Автоустановка приложен
 python scripts/validate_project.py
 python scripts/validate_localizations.py
 python scripts/validate_artwork.py
+python -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 ## Важно
@@ -82,7 +83,7 @@ Release генерирует dSYM для iPhone и Apple Watch. CI сверяе�
 вместе с IPA. В ZIP находится `build-manifest.json` с коммитом, версиями и UUID.
 Выбирайте символы по UUID из отчёта о крэше: одинаковая версия приложения
 не гарантирует одинаковую сборку. Архив dSYM не нужно устанавливать на iPhone.
-Ручной запуск workflow на `main` также публикует пререлиз после тестов.
+Ручной запуск workflow на `main` по умолчанию сохраняет только артефакты. Для пререлиза включите `create_release`; публикация выполняется отдельной задачей после проверок и сверки `SHA256SUMS.txt`.
 Уже опубликованные версии не перезаписываются: повторная сборка сохраняется
 только в Actions artifacts. Для нового выпуска нужно поднять версию в `project.yml`.
 

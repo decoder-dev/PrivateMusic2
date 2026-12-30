@@ -3,6 +3,7 @@ import SwiftUI
 
 struct RemotePlayerView: View {
     @Environment(WatchRemoteViewModel.self) private var remote
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var crownElapsed: Double = 0
     @State private var isScrubbing = false
     @State private var seekTask: Task<Void, Never>?
@@ -17,12 +18,15 @@ struct RemotePlayerView: View {
         }
         .containerBackground(.black.gradient, for: .navigation)
         .onChange(of: remote.state.trackID) { _, _ in
-            isScrubbing = false
-            crownElapsed = remote.state.elapsed
+            cancelSeek()
         }
-        .onAppear {
-            crownElapsed = remote.state.elapsed
+        .onChange(of: remote.isReachable) { _, reachable in
+            if !reachable { cancelSeek() }
         }
+        .onChange(of: remote.state.duration) { _, _ in
+            if !canSeek { cancelSeek() }
+        }
+        .onDisappear(perform: cancelSeek)
     }
 
     private var player: some View {
@@ -32,36 +36,24 @@ struct RemotePlayerView: View {
 
                 Text(remote.state.title)
                     .font(.headline)
-                    .lineLimit(2)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .multilineTextAlignment(.center)
 
                 Text(remote.state.artist)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .multilineTextAlignment(.center)
+
+                // Cached metadata remains visible when the phone is away.
+                // Make that limitation visible before the disabled controls.
+                connectionStatus
 
                 TimelineView(.periodic(from: .now, by: 1)) { timeline in
                     progress(at: timeline.date)
                 }
 
                 controls
-
-                if remote.commandFailed {
-                    Label(
-                        WatchL10n.text("command_failed"),
-                        systemImage: "exclamationmark.circle"
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                } else if !remote.isReachable {
-                    Label(
-                        WatchL10n.text("iphone_unavailable"),
-                        systemImage: "iphone.slash"
-                    )
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
                 queueList
             }
             .padding(.horizontal, 6)
@@ -87,72 +79,145 @@ struct RemotePlayerView: View {
         .accessibilityHidden(true)
     }
 
+    @ViewBuilder
+    private var connectionStatus: some View {
+        if !remote.isReachable {
+            VStack(spacing: 3) {
+                Label(WatchL10n.text("iphone_unavailable"), systemImage: "iphone.slash")
+                    .font(.caption2.weight(.semibold))
+                Text(WatchL10n.text("showing_last_known_track"))
+                    .font(.caption2)
+            }
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+        } else if remote.commandFailed {
+            Label(
+                WatchL10n.text("command_failed"),
+                systemImage: "exclamationmark.circle"
+            )
+            .font(.caption2)
+            .foregroundStyle(.orange)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var canSeek: Bool {
+        WatchProgressPresentation.seekTarget(
+            0, expectedTrackID: remote.state.trackID, state: remote.state, reachable: remote.isReachable
+        ) != nil
+    }
+
+    private func displayedElapsed(at date: Date) -> Double {
+        if isScrubbing { return crownElapsed }
+        // Extrapolate only while connected. The cached snapshot isn't
+        // evidence that audio is still advancing on an unavailable phone.
+        return WatchProgressPresentation.elapsed(
+            state: remote.state, reachable: remote.isReachable, at: date
+        )
+    }
+
+    private var crownBinding: Binding<Double> {
+        let trackID = remote.state.trackID
+        return Binding(
+            get: { clampedElapsed(displayedElapsed(at: .now)) },
+            set: { seconds in
+                guard remote.state.trackID == trackID else { return }
+                scheduleSeek(seconds)
+            }
+        )
+    }
+
+    private func clampedElapsed(_ elapsed: Double) -> Double {
+        WatchProgressPresentation.clamped(elapsed, duration: remote.state.duration)
+    }
+
     private func progress(at date: Date) -> some View {
-        let duration = max(remote.state.duration, 0)
-        let elapsed = isScrubbing
-            ? crownElapsed
-            : remote.state.displayedElapsed(at: date)
+        let duration = remote.state.duration
+        let elapsed = clampedElapsed(displayedElapsed(at: date))
         return VStack(spacing: 3) {
-            if duration > 0 {
-                ProgressView(
-                    value: min(max(elapsed, 0), duration),
-                    total: duration
-                )
-                .tint(.white)
-                .focusable()
-                .digitalCrownRotation(
-                    $crownElapsed,
-                    from: 0,
-                    through: duration,
-                    by: 1,
-                    sensitivity: .medium,
-                    isContinuous: false,
-                    isHapticFeedbackEnabled: true
-                )
-                .onChange(of: crownElapsed) { _, value in
-                    let displayed = remote.state.displayedElapsed(at: .now)
-                    if !isScrubbing, abs(value - displayed) < 1 {
-                        return
-                    }
-                    scheduleSeek(value)
-                }
-                .accessibilityLabel(WatchL10n.text("playback_progress"))
-                .accessibilityValue(
-                    "\(format(elapsed)) / \(format(duration))"
-                )
-                .accessibilityAdjustableAction { direction in
-                    let step: Double = direction == .increment ? 5 : -5
-                    scheduleSeek(
-                        min(max(elapsed + step, 0), duration)
-                    )
+            if duration.isFinite, duration > 0 {
+                if canSeek {
+                    progressBar(elapsed, duration: duration)
+                        .focusable()
+                        .digitalCrownRotation(
+                            crownBinding,
+                            from: 0,
+                            through: duration,
+                            by: 1,
+                            sensitivity: .medium,
+                            isContinuous: false,
+                            isHapticFeedbackEnabled: true
+                        )
+                        .accessibilityAdjustableAction { direction in
+                            switch direction {
+                            case .increment: scheduleSeek(elapsed + 5)
+                            case .decrement: scheduleSeek(elapsed - 5)
+                            @unknown default: break
+                            }
+                        }
+                } else {
+                    progressBar(elapsed, duration: duration)
                 }
                 HStack {
                     Text(format(elapsed))
-                    Spacer()
+                    Spacer(minLength: 4)
                     Text("-\(format(max(0, duration - elapsed)))")
                 }
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            } else {
+            } else if remote.state.isBuffering, remote.isReachable {
                 ProgressView()
                     .accessibilityLabel(WatchL10n.text("loading"))
+            } else {
+                Text(WatchL10n.text("duration_unavailable"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 4)
     }
 
+    private func progressBar(_ elapsed: Double, duration: Double) -> some View {
+        ProgressView(value: elapsed, total: duration)
+            .tint(.white)
+            .accessibilityLabel(WatchL10n.text("playback_progress"))
+            .accessibilityValue("\(format(elapsed)) / \(format(duration))")
+    }
+
     private func scheduleSeek(_ seconds: TimeInterval) {
-        guard remote.isReachable, remote.state.duration > 0 else { return }
+        guard let trackID = remote.state.trackID,
+              let target = WatchProgressPresentation.seekTarget(
+                  seconds, expectedTrackID: trackID, state: remote.state, reachable: remote.isReachable
+              ) else { return }
+        // The binding reads the live position; only actual Crown/VoiceOver
+        // adjustments enter this path, never a programmatic snapshot update.
         isScrubbing = true
-        crownElapsed = seconds
+        crownElapsed = target
         seekTask?.cancel()
         seekTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(280))
             guard !Task.isCancelled else { return }
-            remote.send(.seek, seekTime: seconds)
-            isScrubbing = false
+            defer {
+                isScrubbing = false
+                seekTask = nil
+            }
+            guard let acceptedTarget = WatchProgressPresentation.seekTarget(
+                target, expectedTrackID: trackID, state: remote.state, reachable: remote.isReachable
+            ) else { return }
+            // Bind to the original track, not whatever became current
+            // during the debounce; the phone also validates this ID.
+            remote.send(.seek, trackID: trackID, seekTime: acceptedTarget)
         }
+    }
+
+    private func cancelSeek() {
+        seekTask?.cancel()
+        seekTask = nil
+        isScrubbing = false
     }
 
     private var controls: some View {
@@ -165,50 +230,21 @@ struct RemotePlayerView: View {
                     .padding(.horizontal, 4)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    remote.send(.previous)
-                } label: {
-                    Image(systemName: "backward.fill")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 2) {
+                    previousButton
+                    playPauseButton
+                    nextButton
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(WatchL10n.text("previous_track"))
+                .fixedSize(horizontal: true, vertical: false)
 
-                Button {
-                    remote.send(.togglePlayPause)
-                } label: {
-                    ZStack {
-                        Image(
-                            systemName: remote.state.isPlaying
-                                ? "pause.circle.fill"
-                                : "play.circle.fill"
-                        )
-                        .font(.system(size: 42))
-                        if remote.state.isBuffering {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
+                VStack(spacing: 4) {
+                    playPauseButton
+                    HStack(spacing: 4) {
+                        previousButton
+                        nextButton
                     }
-                    .frame(width: 44, height: 44)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    WatchL10n.text(
-                        remote.state.isPlaying ? "pause" : "play"
-                    )
-                )
-
-                Button {
-                    remote.send(.next)
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(WatchL10n.text("next_track"))
             }
             .font(.title3)
             .padding(.vertical, 4)
@@ -235,6 +271,53 @@ struct RemotePlayerView: View {
         // when pause and skip are needed.
         .disabled(!remote.isReachable)
         .opacity(remote.isReachable ? 1 : 0.45)
+    }
+
+    private var previousButton: some View {
+        Button {
+            remote.send(.previous)
+        } label: {
+            Image(systemName: "backward.fill")
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(WatchL10n.text("previous_track"))
+    }
+
+    private var playPauseButton: some View {
+        Button {
+            remote.send(.togglePlayPause)
+        } label: {
+            ZStack {
+                Image(systemName: remote.state.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 42))
+                if remote.state.isBuffering && remote.isReachable {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(WatchL10n.text(remote.state.isPlaying ? "pause" : "play"))
+        .accessibilityValue(
+            remote.state.isBuffering && remote.isReachable ? WatchL10n.text("loading") : ""
+        )
+    }
+
+    private var nextButton: some View {
+        Button {
+            remote.send(.next)
+        } label: {
+            Image(systemName: "forward.fill")
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(WatchL10n.text("next_track"))
     }
 
     private var queueList: some View {
@@ -270,13 +353,14 @@ struct RemotePlayerView: View {
                                         )
                                     )
                                     .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                                 Text(item.artist)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(isCurrent || !remote.isReachable)
@@ -308,22 +392,28 @@ struct RemotePlayerView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "iphone.and.arrow.forward")
-                .font(.system(size: 36))
-            Text(WatchL10n.text("open_on_iphone"))
-                .font(.headline)
-                .multilineTextAlignment(.center)
-            Text(WatchL10n.text("start_track_hint"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+        ScrollView {
+            VStack(spacing: 10) {
+                Image(systemName: "iphone.and.arrow.forward")
+                    .font(.system(size: 36))
+                    .accessibilityHidden(true)
+                Text(WatchL10n.text("open_on_iphone"))
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(WatchL10n.text("start_track_hint"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .padding()
         }
-        .padding()
     }
 
     private func format(_ interval: TimeInterval) -> String {
-        guard interval.isFinite else { return "0:00" }
+        guard interval.isFinite, interval >= 0, interval < Double(Int.max) else { return "0:00" }
         let seconds = max(0, Int(interval.rounded(.down)))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }

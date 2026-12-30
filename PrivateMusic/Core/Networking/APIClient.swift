@@ -15,7 +15,7 @@ struct VKMethodAvailabilityKey: Hashable {
     }
 }
 
-enum RequestRetryPolicy: Sendable, Equatable {
+enum RequestRetryPolicy: Sendable, Hashable {
     case transient
     /// Stream URL refresh already runs inside AudioPlayer's condition-aware
     /// same-track recovery loop. Retrying here as well multiplies one outage
@@ -104,6 +104,13 @@ enum VKMethodAvailabilityPolicy {
 /// drawn on the method name rather than on a list that would fall behind
 /// VK's API — anything that is not recognisably a read keeps its own
 /// request.
+struct RequestCoalescingKey: Hashable {
+    let path: String
+    let bodyDigest: Data
+    let retryPolicy: RequestRetryPolicy
+    let userAgent: String?
+}
+
 enum RequestCoalescingPolicy {
     static func sharesAnswer(path: String) -> Bool {
         guard let method = path.split(separator: ".").last?.lowercased(),
@@ -119,25 +126,36 @@ enum RequestCoalescingPolicy {
     static func key(
         path: String,
         body: Data?,
-        retryPolicy: RequestRetryPolicy
-    ) -> String? {
+        retryPolicy: RequestRetryPolicy,
+        userAgent: String? = nil
+    ) -> RequestCoalescingKey? {
         guard sharesAnswer(path: path), let body else { return nil }
-        return "\(retryPolicy)\n\(path)\n\(String(decoding: body, as: UTF8.self))"
+        // VK changes its response by User-Agent; do not share across client
+        // changes. Hash the form instead of retaining a second raw token.
+        return RequestCoalescingKey(
+            path: path,
+            bodyDigest: Data(SHA256.hash(data: body)),
+            retryPolicy: retryPolicy,
+            userAgent: userAgent
+        )
     }
 }
 
 /// The API session carries the access token in the request body. A 307/308
 /// redirect would replay that body at whatever host the response names, so
-/// only a same-host https redirect is followed; anything else is delivered
+/// only a same-origin HTTPS redirect is followed; anything else is delivered
 /// as the redirect response and fails as an ordinary HTTP status.
 final class VKAPIRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
     static func allowsRedirect(from original: URL?, to target: URL?) -> Bool {
         guard let original, let target,
+              original.scheme?.lowercased() == "https",
               target.scheme?.lowercased() == "https",
+              original.user == nil, original.password == nil,
               target.user == nil, target.password == nil,
               let originalHost = original.host?.lowercased(),
               let targetHost = target.host?.lowercased() else { return false }
         return originalHost == targetHost
+            && (original.port ?? 443) == (target.port ?? 443)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -156,10 +174,8 @@ enum APIRequestPolicy {
     /// programming error and is refused before a request exists.
     static func resolve(path: String, against baseURL: URL) -> URL? {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL,
-              url.scheme?.lowercased() == "https",
-              url.user == nil, url.password == nil,
-              let host = url.host?.lowercased(),
-              host == baseURL.host?.lowercased() else { return nil }
+              VKAPIRedirectPolicy.allowsRedirect(from: baseURL, to: url)
+        else { return nil }
         return url
     }
 
@@ -189,7 +205,7 @@ actor APIClient {
     /// See `VKMethodAvailabilityPolicy`.
     private var unavailableMethods = Set<VKMethodAvailabilityKey>()
     /// Reads currently on the wire, by `RequestCoalescingPolicy.key`.
-    private var inFlightReads: [String: Task<Data, Error>] = [:]
+    private var inFlightReads: [RequestCoalescingKey: Task<Data, Error>] = [:]
 
     init(
         baseURL: URL,
@@ -296,6 +312,7 @@ actor APIClient {
         form: [String: String],
         retryPolicy: RequestRetryPolicy
     ) async throws -> Data {
+        try Task.checkCancellation()
         guard let url = APIRequestPolicy.resolve(path: path, against: baseURL) else {
             throw APIError.invalidRequest
         }
@@ -334,7 +351,8 @@ actor APIClient {
         guard let key = RequestCoalescingPolicy.key(
             path: path,
             body: request.httpBody,
-            retryPolicy: retryPolicy
+            retryPolicy: retryPolicy,
+            userAgent: request.value(forHTTPHeaderField: "User-Agent")
         ) else {
             return try await send(
                 request,
@@ -348,7 +366,7 @@ actor APIClient {
                 .api,
                 "POST \(path) shared with an identical request already in flight"
             )
-            return try await existing.value
+            return try await sharedResponse(existing)
         }
         let shared = Task { [self] in
             try await send(
@@ -360,7 +378,20 @@ actor APIClient {
         }
         inFlightReads[key] = shared
         defer { inFlightReads[key] = nil }
-        return try await shared.value
+        return try await sharedResponse(shared)
+    }
+
+    private func sharedResponse(_ task: Task<Data, Error>) async throws -> Data {
+        // A shared read cannot be cancelled by one waiter while another still
+        // needs it, but a cancelled waiter must not consume its late response.
+        do {
+            let data = try await task.value
+            try Task.checkCancellation()
+            return data
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
     }
 
     private func send(
@@ -370,6 +401,7 @@ actor APIClient {
         retryPolicy: RequestRetryPolicy
     ) async throws -> Data {
         for attempt in 0..<retryPolicy.maximumAttempts {
+            try Task.checkCancellation()
             let started = Date()
             AppLog.shared.debug(
                 .api,
@@ -377,6 +409,7 @@ actor APIClient {
             )
             do {
                 let (data, response) = try await session.data(for: request)
+                try Task.checkCancellation()
                 let elapsedMs = Date().timeIntervalSince(started) * 1000
                 guard let http = response as? HTTPURLResponse else {
                     AppLog.shared.error(.api, "POST \(path) invalid response")
@@ -410,7 +443,7 @@ actor APIClient {
                     from: data
                 )
                 let vkError = vkEnvelope?.error
-                if http.statusCode == 401 || vkError?.errorCode == 5 {
+                if http.statusCode == 401 {
                     AppLog.shared.error(.api, "POST \(path) unauthorized")
                     throw APIError.unauthorized
                 }
@@ -423,6 +456,10 @@ actor APIClient {
                 }
 
                 if let error = vkError {
+                    if error.errorCode == 5 {
+                        AppLog.shared.error(.api, "POST \(path) unauthorized")
+                        throw APIError.unauthorized
+                    }
                     if retryPolicy == .transient,
                        [6, 10].contains(error.errorCode),
                        attempt + 1 < retryPolicy.maximumAttempts {
@@ -531,6 +568,14 @@ private struct VKErrorPayload: Decodable {
     enum CodingKeys: String, CodingKey {
         case errorCode = "error_code"
         case errorMsg = "error_msg"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        errorCode = try container.decode(Int.self, forKey: .errorCode)
+        // The numeric VK contract is authoritative even when a proxy or a
+        // changed API response omits (or malforms) the explanatory string.
+        errorMsg = (try? container.decode(String.self, forKey: .errorMsg)) ?? ""
     }
 }
 

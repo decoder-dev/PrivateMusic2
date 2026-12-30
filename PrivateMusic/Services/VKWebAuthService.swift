@@ -67,7 +67,14 @@ struct VKWebAuthService: Sendable {
         configuration.allowsConstrainedNetworkAccess = true
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 45
-        let session = URLSession(configuration: configuration)
+        // The manually assembled Cookie header is credential material.
+        // Never allow a redirect to replay it at any other HTTPS origin.
+        let session = URLSession(
+            configuration: configuration,
+            delegate: VKAPIRedirectPolicy(),
+            delegateQueue: nil
+        )
+        defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(
             url: tokenURL,

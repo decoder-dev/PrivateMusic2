@@ -16,6 +16,11 @@ enum AppLogRedaction {
         "password",
         "code",
         "remixdsid",
+        "remixsid",
+        "remixsid6",
+        "remixnsid",
+        "refresh_cookie",
+        "refreshcookie",
         "p",
         "hash",
         "cookie",
@@ -45,14 +50,16 @@ enum AppLogRedaction {
             (#"(?i)(access_token=)[^&\s]+"#, "$1<redacted>"),
             (#"(?i)(refresh_token=)[^&\s]+"#, "$1<redacted>"),
             (#"(?i)(token=)[^&\s]+"#, "$1<redacted>"),
-            (#"(?i)(remixdsid=)[^&\s]+"#, "$1<redacted>"),
+            // Cookie credentials may be logged as name=value rather than
+            // under a Cookie header. Stop at semicolons as well as ampersands.
+            (#"(?i)(\b(?:remixdsid|remixsid6?|remixnsid|session_id|refresh_cookie|refreshcookie)=)[^&;\s]+"#, "$1<redacted>"),
             (#"(?i)(cookie:\s*)[^\n]+"#, "$1<redacted>"),
             (#"(?i)(authorization:\s*bearer\s+)[^\s]+"#, "$1<redacted>"),
             // Signed stream URLs, session ids and secrets in query form.
             (#"(?i)((?:extra|sig|sid|secret|password)=)[^&\s]+"#, "$1<redacted>"),
             // The same keys when a body is logged as JSON.
             (
-                #"(?i)("(?:access_token|refresh_token|token|access_key|secret|password|remixsid|sid|extra)"\s*:\s*")(?:\\.|[^"\\])*"#,
+                #"(?i)("(?:access_token|refresh_token|token|access_key|secret|password|remixdsid|remixsid6?|remixnsid|session_id|refresh_cookie|refreshcookie|[a-z0-9_]*secret|cookie|sid|extra)"\s*:\s*")(?:\\.|[^"\\])*"#,
                 "$1<redacted>"
             ),
             (#"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1<redacted>"),

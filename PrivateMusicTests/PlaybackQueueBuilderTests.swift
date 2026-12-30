@@ -338,6 +338,56 @@ final class AudioPlayerTransitionTests: XCTestCase {
         XCTAssertEqual(player.duration, second.duration)
     }
 
+    func testUnavailableNextTrackDoesNotLeavePreviousPlaybackItem() {
+        let context = makePlayer()
+        defer { context.player.stop(); context.defaults.removePersistentDomain(forName: context.suite) }
+        let first = track(id: 1, duration: 120, streamURL: silentWAVURL)
+        let missing = track(id: 2, duration: 245)
+
+        context.player.configureOfflinePlayback(
+            lookup: { $0.id == first.id ? silentWAVURL : nil },
+            invalidate: { _ in },
+            markPlayed: { _ in }
+        )
+        context.player.play(first, in: [first, missing], allowsContinuation: false)
+        XCTAssertNotNil(context.player.currentPlaybackItemForDiagnostics)
+        context.player.next()
+
+        XCTAssertEqual(context.player.currentTrack?.id, missing.id)
+        XCTAssertNil(context.player.currentPlaybackItemForDiagnostics)
+        XCTAssertFalse(context.player.isPlaying)
+        XCTAssertFalse(context.player.isBuffering)
+        XCTAssertNotNil(context.player.errorMessage)
+    }
+
+    func testToggleDuringNextTrackRefreshCancelsPendingPlayback() {
+        let context = makePlayer()
+        defer { context.player.stop(); context.defaults.removePersistentDomain(forName: context.suite) }
+        let first = track(id: 1, duration: 120, streamURL: silentWAVURL)
+        let missing = track(id: 2, duration: 245)
+        context.player.configureOfflinePlayback(
+            lookup: { $0.id == first.id ? silentWAVURL : nil },
+            invalidate: { _ in },
+            markPlayed: { _ in }
+        )
+        context.player.play(first, in: [first, missing], allowsContinuation: false)
+        XCTAssertNotNil(context.player.currentPlaybackItemForDiagnostics)
+        context.player.configureStreamRefresh { _ in
+            try await Task.sleep(for: .seconds(10))
+            throw APIError.invalidResponse
+        }
+        context.player.next()
+        XCTAssertTrue(context.player.isBuffering)
+        XCTAssertNil(context.player.currentPlaybackItemForDiagnostics)
+
+        context.player.playPause()
+
+        XCTAssertEqual(context.player.currentTrack?.id, missing.id)
+        XCTAssertFalse(context.player.isPlaying)
+        XCTAssertFalse(context.player.isBuffering)
+        XCTAssertNil(context.player.currentPlaybackItemForDiagnostics)
+    }
+
     func testContinuationIsDeduplicatedAndResetsProgress() async {
         let context = makePlayer()
         defer {

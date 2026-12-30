@@ -12,21 +12,20 @@ final class SessionStore {
     @ObservationIgnored var onAccountChange: (() -> Void)?
 
     private let keychain: any KeychainStoring
+    private let defaults: UserDefaults
     private let sessionAccount = "vk-session-v2"
     private let profileAccount = "vk-profile-v1"
-    /// Set when logout could not delete the credentials; the next launch
-    /// finishes the wipe instead of silently signing the user back in.
+    /// Set while logout is wiping credentials; the next launch resumes an
+    /// interrupted wipe instead of silently signing the user back in.
     private static let pendingWipeKey = "session.pendingWipe"
 
-    init(keychain: any KeychainStoring) {
+    init(keychain: any KeychainStoring, defaults: UserDefaults = .standard) {
         self.keychain = keychain
-        if UserDefaults.standard.bool(forKey: Self.pendingWipeKey) {
-            let wiped = (try? keychain.delete(account: sessionAccount)) != nil
-                && (try? keychain.delete(account: profileAccount)) != nil
-            if wiped {
-                UserDefaults.standard.removeObject(forKey: Self.pendingWipeKey)
-            }
-            AppLog.shared.info(.session, "Finished an interrupted logout wiped=\(wiped)")
+        self.defaults = defaults
+        if defaults.bool(forKey: Self.pendingWipeKey) {
+            let deletionError = wipeSavedCredentials()
+            errorMessage = deletionError?.localizedDescription
+            AppLog.shared.info(.session, "Finished an interrupted logout wiped=\(deletionError == nil)")
             return
         }
         do {
@@ -100,6 +99,13 @@ final class SessionStore {
             refreshCookie: refreshCookie,
             webUserAgent: webUserAgent
         )
+        // An explicitly requested new login must not leave the previous
+        // logout marker behind: otherwise the next launch wipes this login.
+        // Finish the old wipe before writing either of the new credentials.
+        if defaults.bool(forKey: Self.pendingWipeKey),
+           let deletionError = wipeSavedCredentials() {
+            throw deletionError
+        }
         try keychain.save(value, account: sessionAccount)
         try? keychain.save(profile, account: profileAccount)
         let changesAccount = session == nil || resolvedOfflineAccountID != profile.id
@@ -116,8 +122,15 @@ final class SessionStore {
 
     func updateWebSession(
         _ result: VKWebAuthResult,
-        profile: UserProfile
+        profile: UserProfile,
+        expectedAccountID: Int? = nil
     ) throws {
+        // The token response and the token-authenticated profile must agree.
+        // A background refresh must additionally stay within its old account.
+        guard (result.userID == nil || result.userID == profile.id),
+              (expectedAccountID == nil || expectedAccountID == profile.id) else {
+            throw APIError.unauthorized
+        }
         try connect(
             accessToken: result.accessToken,
             userAgent: result.apiUserAgent,
@@ -138,12 +151,8 @@ final class SessionStore {
             return false
         }
         let changesAccount = resolvedOfflineAccountID != profile.id
-        var persistenceError: Error?
-        do {
-            try keychain.save(profile, account: profileAccount)
-        } catch {
-            persistenceError = error
-        }
+        // Persist an identity change first. If it fails, do not publish a
+        // profile that disagrees with the account used by every offline store.
         if currentSession.userID != profile.id {
             let updated = currentSession.updatingUserID(profile.id)
             do {
@@ -151,8 +160,15 @@ final class SessionStore {
                 session = updated
                 sessionRevision &+= 1
             } catch {
-                persistenceError = persistenceError ?? error
+                errorMessage = error.localizedDescription
+                return false
             }
+        }
+        var persistenceError: Error?
+        do {
+            try keychain.save(profile, account: profileAccount)
+        } catch {
+            persistenceError = error
         }
         self.profile = profile
         if changesAccount { accountDidChange() }
@@ -161,30 +177,36 @@ final class SessionStore {
     }
 
     func logout() {
-        var deletionError: String?
-        for account in [sessionAccount, profileAccount] {
-            do {
-                try keychain.delete(account: account)
-            } catch {
-                // One retry: a locked keychain often opens a moment later.
-                do {
-                    try keychain.delete(account: account)
-                } catch {
-                    deletionError = deletionError ?? error.localizedDescription
-                }
-            }
-        }
-        if deletionError != nil {
-            UserDefaults.standard.set(true, forKey: Self.pendingWipeKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Self.pendingWipeKey)
-        }
+        // Mark before deleting so termination between the two keychain
+        // operations doesn't allow the next launch to restore a partial wipe.
+        defaults.set(true, forKey: Self.pendingWipeKey)
+        let deletionError = wipeSavedCredentials()
         session = nil
         profile = nil
         sessionRevision &+= 1
         accountDidChange()
-        errorMessage = deletionError
+        errorMessage = deletionError?.localizedDescription
         AppLog.shared.info(.session, "Session logged out")
+    }
+
+    private func wipeSavedCredentials() -> Error? {
+        var firstError: Error?
+        // Always attempt both deletes, even if the first fails.
+        for account in [sessionAccount, profileAccount] {
+            do {
+                try keychain.delete(account: account)
+            } catch {
+                do {
+                    try keychain.delete(account: account)
+                } catch {
+                    firstError = firstError ?? error
+                }
+            }
+        }
+        if firstError == nil {
+            defaults.removeObject(forKey: Self.pendingWipeKey)
+        }
+        return firstError
     }
 
     private func accountDidChange() {

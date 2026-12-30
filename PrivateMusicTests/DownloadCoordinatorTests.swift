@@ -141,6 +141,121 @@ final class DownloadCoordinatorTests: XCTestCase {
         XCTAssertEqual(counter.value, 1)
     }
 
+    func testCancelledSubscriberReturnsWhileSharedWorkContinues() async throws {
+        let coordinator = DownloadCoordinator()
+        let gate = OperationGate()
+        let counter = Counter()
+        let started = expectation(description: "operation started")
+        let joined = expectation(description: "second caller joined")
+        let cancelled = expectation(description: "first caller cancelled")
+        let first = Task { @MainActor in
+            defer { cancelled.fulfill() }
+            do {
+                try await coordinator.download(id: "shared-gate") {
+                    counter.increment()
+                    started.fulfill()
+                    await gate.wait()
+                }
+                XCTFail("Cancelled caller must not succeed")
+            } catch is CancellationError {
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+        await fulfillment(of: [started], timeout: 1)
+        let second = Task { @MainActor in
+            joined.fulfill()
+            try await coordinator.download(id: "shared-gate") {
+                XCTFail("Duplicate operation must not run")
+            }
+        }
+        await fulfillment(of: [joined], timeout: 1)
+        first.cancel()
+        // The operation is deliberately gated. Cancellation must not wait
+        // for its other subscriber to finish.
+        await fulfillment(of: [cancelled], timeout: 1)
+        XCTAssertTrue(coordinator.isBusy)
+        gate.open()
+        await first.value
+        try await second.value
+        XCTAssertEqual(counter.value, 1)
+        XCTAssertFalse(coordinator.isBusy)
+    }
+
+    func testRetryAfterCancelAllDoesNotJoinDrainingOperation() async throws {
+        let coordinator = DownloadCoordinator()
+        let gate = OperationGate()
+        let started = expectation(description: "old operation started")
+        let queued = expectation(description: "new caller queued")
+        let retries = Counter()
+        let first = Task { @MainActor in
+            try await coordinator.download(id: "retry") {
+                started.fulfill()
+                // Cancellation is cooperative; this simulates a service
+                // still cleaning up after cancelAll.
+                await gate.wait()
+            }
+        }
+        await fulfillment(of: [started], timeout: 1)
+        coordinator.cancelAll()
+        coordinator.unblockQueue()
+        let retry = Task { @MainActor in
+            queued.fulfill()
+            try await coordinator.download(id: "retry") {
+                retries.increment()
+            }
+        }
+        await fulfillment(of: [queued], timeout: 1)
+        XCTAssertEqual(retries.value, 0)
+        gate.open()
+        do {
+            try await first.value
+            XCTFail("Cancelled operation must not report success")
+        } catch is CancellationError {}
+        try await retry.value
+        XCTAssertEqual(retries.value, 1)
+        await coordinator.waitUntilIdle()
+        XCTAssertFalse(coordinator.isBusy)
+    }
+
+    func testCancellingQueuedSubscribersDoesNotStartTheirOperation() async throws {
+        let coordinator = DownloadCoordinator()
+        let gate = OperationGate()
+        let started = expectation(description: "slots full")
+        started.expectedFulfillmentCount = 3
+        let blockers = (0..<3).map { index in
+            Task { @MainActor in
+                try await coordinator.download(id: "gate-\(index)") {
+                    started.fulfill()
+                    await gate.wait()
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 1)
+        let queued = expectation(description: "duplicates queued")
+        queued.expectedFulfillmentCount = 2
+        let cancelled = (0..<2).map { _ in
+            Task { @MainActor in
+                queued.fulfill()
+                try await coordinator.download(id: "cancelled-queued") {
+                    XCTFail("Cancelled queued operation must not start")
+                }
+            }
+        }
+        await fulfillment(of: [queued], timeout: 1)
+        for task in cancelled { task.cancel() }
+        for task in cancelled {
+            do {
+                try await task.value
+                XCTFail("Expected CancellationError")
+            } catch is CancellationError {}
+        }
+        gate.open()
+        for task in blockers { try await task.value }
+        try await coordinator.download(id: "new") {}
+        XCTAssertFalse(coordinator.isBusy)
+    }
+
     func testQueuedDuplicatesDoNotConsumeConcurrencySlots() async throws {
         let coordinator = DownloadCoordinator()
         let blockersStarted = expectation(description: "three blockers started")
@@ -213,4 +328,22 @@ private final class PeakTracker: @unchecked Sendable {
         lock.withLock { active -= 1 }
     }
     private let lock = NSLock()
+}
+
+/// A controllable asynchronous operation, independent of HTTP and timing.
+@MainActor
+private final class OperationGate {
+    private var isOpen = false
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        for continuation in continuations { continuation.resume() }
+        continuations.removeAll()
+    }
 }
