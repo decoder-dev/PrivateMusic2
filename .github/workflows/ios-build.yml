@@ -26,23 +26,14 @@ permissions:
   contents: read
 
 jobs:
-  lint:
-    name: SwiftLint
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install SwiftLint
-        run: brew install swiftlint
-
-      - name: Lint
-        run: swiftlint lint --reporter github-actions-logging
-
   native:
     name: Rust native core
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Compiles the original C reference and checks the Rust implementation
       # against it bit for bit, then runs the crate's own tests.
@@ -50,10 +41,13 @@ jobs:
         run: cargo test --release --locked --manifest-path native/Cargo.toml
 
   test:
-    name: Unit tests (Xcode 26.5)
+    name: SwiftLint and unit tests (Xcode 26.5)
     runs-on: macos-26
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Select Xcode 26.5
         run: sudo xcode-select -s /Applications/Xcode_26.5.app
@@ -64,6 +58,14 @@ jobs:
           python3 scripts/validate_localizations.py
           python3 scripts/validate_artwork.py
           python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      # Run the unchanged lint gate on the same hosted macOS runner as XCTest.
+      # A separate lint runner repeatedly never acquired a runner.
+      - name: Install SwiftLint
+        run: brew install swiftlint
+
+      - name: Lint
+        run: swiftlint lint --reporter github-actions-logging
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -158,12 +160,15 @@ jobs:
 
   build:
     name: Build IPA (Xcode 27)
-    needs: [lint, test, native]
+    needs: [test, native]
     runs-on: xcode-27
-    permissions:
-      contents: write
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Select Xcode 27
         run: |
@@ -181,10 +186,12 @@ jobs:
       # to be hard-coded in ~11 places in this file, so every bump meant
       # editing all of them and one miss shipped a mismatched artifact.
       - name: Resolve version
+        id: version
         run: |
           VERSION="$(awk '/^ *MARKETING_VERSION:/ {print $2; exit}' project.yml)"
           test -n "$VERSION"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building $VERSION"
 
       - name: Validate source package
@@ -254,12 +261,76 @@ jobs:
             "$APP_PATH" \
             "$PWD/artifacts/PrivateMusic-$VERSION-iphone-unsigned.ipa"
 
+      - name: Generate artifact checksums
+        run: |
+          cd artifacts
+          shasum -a 256 \
+            "PrivateMusic-$VERSION-iphone-unsigned.ipa" \
+            "PrivateMusic-$VERSION-unsigned.ipa" \
+            "PrivateMusic-$VERSION-$GITHUB_SHA-dSYMs.zip" > SHA256SUMS.txt
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PrivateMusic-${{ env.VERSION }}-unsigned
+          path: |
+            artifacts/PrivateMusic-${{ env.VERSION }}-iphone-unsigned.ipa
+            artifacts/PrivateMusic-${{ env.VERSION }}-unsigned.ipa
+            artifacts/PrivateMusic-${{ env.VERSION }}-${{ github.sha }}-dSYMs.zip
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish verified release
+    needs: build
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Private Music ')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.create_release == true && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A main push is eligible only when its explicit commit subject exactly
+      # names the version resolved by the verified build; ordinary pushes do not publish.
+      - name: Validate explicit main release intent
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%s)" = "Release Private Music $VERSION"
+
+      - name: Download verified build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: PrivateMusic-${{ needs.build.outputs.version }}-unsigned
+          path: artifacts
+
+      - name: Verify artifact checksum and commit
+        run: |
+          cd artifacts
+          sha256sum --strict -c SHA256SUMS.txt
+          test -f "PrivateMusic-$VERSION-iphone-unsigned.ipa"
+          test -f "PrivateMusic-$VERSION-unsigned.ipa"
+          test -f "PrivateMusic-$VERSION-$GITHUB_SHA-dSYMs.zip"
+          python3 - <<'PYTHON'
+          import json, os, zipfile
+          with zipfile.ZipFile(f"PrivateMusic-{os.environ['VERSION']}-{os.environ['GITHUB_SHA']}-dSYMs.zip") as archive:
+              manifest = json.loads(archive.read("build-manifest.json"))
+          if manifest["commit"] != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Artifact manifest commit mismatch")
+          PYTHON
+
       # Verification builds only upload artifacts. Publishing is an explicit final step.
       # Published versions are immutable: reruns preserve existing binaries and release status.
       - name: Publish GitHub release
-        if: >-
-          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-          (github.event_name == 'workflow_dispatch' && inputs.create_release == true && github.ref == 'refs/heads/main')
         env:
           GH_TOKEN: ${{ github.token }}
           STABLE_RELEASE: ${{ inputs.stable_release == true }}
@@ -282,6 +353,7 @@ jobs:
             "$PWD/artifacts/PrivateMusic-$VERSION-iphone-unsigned.ipa"
             "$PWD/artifacts/PrivateMusic-$VERSION-unsigned.ipa"
             "$PWD/artifacts/PrivateMusic-$VERSION-$GITHUB_SHA-dSYMs.zip"
+            "$PWD/artifacts/SHA256SUMS.txt"
           )
           TAG="v$VERSION"
           if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
@@ -301,6 +373,14 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::notice::Release $TAG already exists; preserving its assets, notes and release status. New outputs are available as Actions artifacts. Bump MARKETING_VERSION for a new release."
           else
+            # A pre-existing tag must identify this exact commit. Do not silently
+            # attach binaries from another commit to an old tag.
+            refs="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+            tag_commit="$(awk -v ref="refs/tags/$TAG" '$2 == ref {direct=$1} $2 == ref "^{}" {peeled=$1} END {print (peeled ? peeled : direct)}' <<< "$refs")"
+            if [ -n "$tag_commit" ] && [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $TAG points to a different commit"
+              exit 1
+            fi
             echo "Creating release $TAG on $GITHUB_SHA"
             retry gh release create "$TAG" "${ASSETS[@]}" \
               --target "$GITHUB_SHA" \
@@ -308,15 +388,3 @@ jobs:
               --notes-file "$NOTES" \
               "${RELEASE_ARGS[@]}"
           fi
-
-      - name: Upload unsigned IPA
-        if: success() || failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: PrivateMusic-${{ env.VERSION }}-unsigned
-          path: |
-            artifacts/PrivateMusic-${{ env.VERSION }}-iphone-unsigned.ipa
-            artifacts/PrivateMusic-${{ env.VERSION }}-unsigned.ipa
-            artifacts/PrivateMusic-${{ env.VERSION }}-${{ github.sha }}-dSYMs.zip
-          if-no-files-found: error
-          retention-days: 14

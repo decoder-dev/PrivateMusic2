@@ -396,6 +396,24 @@ final class WatchRemoteProtocolTests: XCTestCase {
         XCTAssertNotEqual(base, differentQueue)
     }
 
+    func testDisconnectedWatchShowsLastSnapshotAndCannotSeek() {
+        let capturedAt = Date(timeIntervalSince1970: 100)
+        let state = WatchRemoteState(
+            trackID: "test_1", title: "Test", artist: "Synthetic",
+            artworkURL: nil, isPlaying: true, isBuffering: false,
+            elapsed: 10, duration: 100, snapshotDate: capturedAt
+        )
+        let later = capturedAt.addingTimeInterval(30)
+        XCTAssertEqual(WatchProgressPresentation.elapsed(state: state, reachable: true, at: later), 40)
+        XCTAssertEqual(WatchProgressPresentation.elapsed(state: state, reachable: false, at: later), 10)
+        XCTAssertNil(WatchProgressPresentation.seekTarget(20, expectedTrackID: "test_1", state: state, reachable: false))
+        XCTAssertNil(WatchProgressPresentation.seekTarget(20, expectedTrackID: "old_track", state: state, reachable: true))
+        XCTAssertNil(WatchProgressPresentation.seekTarget(.infinity, expectedTrackID: "test_1", state: state, reachable: true))
+        XCTAssertNil(WatchProgressPresentation.seekTarget(20, expectedTrackID: nil, state: .empty, reachable: true))
+        XCTAssertEqual(WatchProgressPresentation.seekTarget(115, expectedTrackID: "test_1", state: state, reachable: true), 100)
+        XCTAssertEqual(WatchProgressPresentation.seekTarget(-5, expectedTrackID: "test_1", state: state, reachable: true), 0)
+    }
+
     func testSeekEnvelopeRoundTripsAndBindsToCurrentTrack() {
         let envelope = WatchRemoteCommandEnvelope(
             command: .seek,

@@ -1,15 +1,6 @@
 import SwiftUI
 
 struct SearchView: View {
-    private enum Scope: String, CaseIterable {
-        case tracks = "library.tracks"
-        case artists = "artists"
-        case albums = "library.albums"
-        case playlists = "library.playlists"
-
-        var title: String { L10n.text(rawValue) }
-    }
-
     @Environment(AppEnvironment.self) private var environment
     @Environment(SessionStore.self) private var sessionStore
     @Environment(NetworkMonitor.self) private var networkMonitor
@@ -18,16 +9,19 @@ struct SearchView: View {
     @Environment(LikedAlbumsStore.self) private var likedAlbumsStore
     @Environment(MainTabScrollCoordinator.self) private var scrollCoordinator
     @State private var model = SearchViewModel()
-    @State private var scope: Scope = .tracks
+    @State private var scope: SearchScope = .tracks
     @State private var pendingLibraryTrackIDs = Set<String>()
     @State private var pendingAlbumIDs = Set<String>()
     @State private var isSystemSearchPresented = false
     @FocusState private var isSearchFocused: Bool
     let isActive: Bool
 
-    init(isActive: Bool = true, model: SearchViewModel? = nil) {
+    init(
+        isActive: Bool = true, model: SearchViewModel? = nil, initialScope: SearchScope = .tracks
+    ) {
         self.isActive = isActive
         if let model { _model = State(initialValue: model) }
+        _scope = State(initialValue: initialScope)
     }
 
     var body: some View {
@@ -184,33 +178,73 @@ struct SearchView: View {
 
     @ViewBuilder
     private var content: some View {
-        switch model.state {
+        let presentation = model.presentation(for: scope)
+        switch presentation.state {
         case .idle:
             searchLanding
         case .needsMoreCharacters:
-            SearchStatusView(
-                title: "enter_one_more_character",
-                systemImage: "character.cursor.ibeam",
-                description: "search_requires_at_least_two_characters"
-            )
+            statusWithSaved(records: []) {
+                SearchStatusView(
+                    title: "enter_one_more_character",
+                    systemImage: "character.cursor.ibeam",
+                    description: "search_requires_at_least_two_characters"
+                )
+            }
         case .loading:
-            if savedRecords.isEmpty { searchLoading } else {
-                ScrollView { SavedLyricsResults(records: savedRecords, query: model.query, resolve: resolveSavedTrack) }
+            let records = savedRecords
+            if records.isEmpty {
+                searchLoading
+            } else {
+                statusWithSaved(records: records) {
+                    ProgressView(L10n.text("search.searching"))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, BubbleSpacing.l)
+                }
             }
         case .results:
             searchResults
         case .empty:
-            searchResults
-        case let .failure(message):
-            if savedRecords.isEmpty {
-                searchFailure(message)
-            } else {
-                ScrollView {
-                    SavedLyricsResults(records: savedRecords, query: model.query, resolve: resolveSavedTrack)
-                    searchFailure(message)
+            statusWithSaved(records: savedRecords) {
+                if presentation.canLoadMore {
+                    SearchStatusView(
+                        title: "search.no_matches_yet",
+                        systemImage: scope.emptyIcon,
+                        description: "search.continue_hint",
+                        actionTitle: "features.load_more",
+                        action: loadMoreInSelectedScope
+                    )
+                } else {
+                    SearchStatusView(
+                        title: scope.emptyTitle,
+                        systemImage: scope.emptyIcon,
+                        description: scope == .tracks
+                            ? "try_the_albums_artists_or_playlists_tab"
+                            : "try_changing_your_query"
+                    )
                 }
             }
+        case let .failure(message):
+            statusWithSaved(records: savedRecords) {
+                searchFailure(message, presentation: presentation)
+            }
         }
+    }
+
+    /// The status belongs to the selected scope, including while saved
+    /// lyrics are already visible. Keep both in the same scrollable surface
+    /// so the keyboard and accessibility-size text cannot hide retry.
+    private func statusWithSaved<Status: View>(
+        records: [SavedLyricsRecord], @ViewBuilder status: () -> Status
+    ) -> some View {
+        ScrollView {
+            VStack(spacing: BubbleSpacing.m) {
+                SavedLyricsResults(records: records, query: model.query, resolve: resolveSavedTrack)
+                status()
+            }
+            .id(MainTabScrollDestination.search)
+            .padding(.vertical, BubbleSpacing.m)
+        }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private var savedRecords: [SavedLyricsRecord] { environment.savedLyricsStore.search(model.query) }
@@ -238,14 +272,21 @@ struct SearchView: View {
         }
     }
 
-    private func searchFailure(_ message: String) -> some View {
+    private func searchFailure(
+        _ message: String, presentation: SearchScopePresentation
+    ) -> some View {
         VStack(spacing: 12) {
-            if model.failureOffersVPNHelp, networkMonitor.isReachable {
-                VPNWarningCard(retry: submitSearch)
-            } else {
-                SearchStatusView(title: "search_error", systemImage: "wifi.exclamationmark",
-                                 description: message, descriptionIsLocalizedKey: false,
-                                 actionTitle: "action.retry", action: submitSearch)
+            SearchStatusView(
+                title: scope.errorTitle,
+                systemImage: "wifi.exclamationmark",
+                description: message,
+                descriptionIsLocalizedKey: false,
+                actionTitle: "action.retry",
+                action: retrySelectedScope
+            )
+            if presentation.offersVPNHelp, networkMonitor.isReachable {
+                VPNConnectionAdvice()
+                    .padding(.horizontal, PremiumLayout.screenPadding)
             }
         }
     }
@@ -354,92 +395,38 @@ struct SearchView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(L10n.text("searching"))
             .accessibilityValue(model.normalizedQuery)
-                .padding(.horizontal, PremiumLayout.screenPadding)
-                .padding(.top, BubbleSpacing.s)
+            .id(MainTabScrollDestination.search)
+            .padding(.horizontal, PremiumLayout.screenPadding)
+            .padding(.top, BubbleSpacing.s)
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
     }
 
+    @ViewBuilder
     private var searchResults: some View {
+        let presentation = model.presentation(for: scope)
         VStack(spacing: 0) {
-            if scope == .tracks, let error = model.errorMessage {
-                inlineRetry(message: error, offersVPNHelp: model.trackOffersVPNHelp, action: submitSearch)
-                    .padding(.horizontal, PremiumLayout.screenPadding)
-                    .padding(.bottom, BubbleSpacing.s)
+            if let error = presentation.errorMessage, !presentation.retryLoadsNextPage {
+                inlineRetry(
+                    message: error,
+                    offersVPNHelp: presentation.offersVPNHelp,
+                    action: retrySelectedScope
+                )
+                .padding(.horizontal, PremiumLayout.screenPadding)
+                .padding(.bottom, BubbleSpacing.s)
             }
-
-            if scope == .tracks {
-                if model.tracks.isEmpty && savedRecords.isEmpty {
-                    SearchStatusView(
-                        title: "no_tracks_found",
-                        systemImage: "music.note",
-                        description:
-                            "try_the_albums_artists_or_playlists_tab"
-                    )
-                } else {
-                    trackResults
-                }
-            } else if scope == .artists {
-                if model.artists.isEmpty && savedRecords.isEmpty {
-                    SearchStatusView(
-                        title: "no_artists_found",
-                        systemImage: "person.wave.2",
-                        description: "try_changing_your_query"
-                    )
-                } else {
-                    artistResults
-                }
-            } else if scope == .albums {
-                if model.isLoadingAlbums && model.albums.isEmpty && savedRecords.isEmpty {
-                    searchLoading
-                } else if let error = model.albumErrorMessage,
-                          model.albums.isEmpty && savedRecords.isEmpty {
-                    SearchStatusView(
-                        title: "album_search_failed",
-                        systemImage: "wifi.exclamationmark",
-                        description: error,
-                        descriptionIsLocalizedKey: false,
-                        actionTitle: "action.retry",
-                        action: submitSearch
-                    )
-                } else if model.albums.isEmpty && savedRecords.isEmpty {
-                    SearchStatusView(
-                        title: "no_albums_found",
-                        systemImage: "square.stack",
-                        description: "try_changing_your_query"
-                    )
-                } else {
-                    albumResults
-                }
-            } else {
-                if model.isLoadingPlaylists && model.playlists.isEmpty && savedRecords.isEmpty {
-                    searchLoading
-                } else if let error = model.playlistErrorMessage,
-                          model.playlists.isEmpty && savedRecords.isEmpty {
-                    SearchStatusView(
-                        title: "playlist_search_failed",
-                        systemImage: "wifi.exclamationmark",
-                        description: error,
-                        descriptionIsLocalizedKey: false,
-                        actionTitle: "action.retry",
-                        action: submitSearch
-                    )
-                } else if model.playlists.isEmpty && savedRecords.isEmpty {
-                    SearchStatusView(
-                        title: "no_playlists_found",
-                        systemImage: "rectangle.stack",
-                        description: "try_changing_your_query"
-                    )
-                } else {
-                    playlistResults
-                }
+            switch scope {
+            case .tracks: trackResults
+            case .artists: artistResults
+            case .albums: albumResults
+            case .playlists: playlistResults
             }
         }
     }
 
     private var scopePicker: some View {
-        AdaptiveCategoryPicker(items: Scope.allCases, title: { $0.title },
+        AdaptiveCategoryPicker(items: SearchScope.allCases, title: { $0.title },
                                label: L10n.text("search_type"), selection: $scope)
     }
 
@@ -481,22 +468,7 @@ struct SearchView: View {
                     }
             }
 
-            if model.isLoadingMore {
-                HStack {
-                    Spacer()
-                    ProgressView(L10n.text("loading_more"))
-                    Spacer()
-                }
-                .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            } else if let message = model.paginationErrorMessage {
-                inlineRetry(message: message, offersVPNHelp: model.paginationOffersVPNHelp, action: loadMore)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-                    .listRowSeparator(.hidden)
-            }
+            resultsFooter
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, 0)
@@ -525,22 +497,7 @@ struct SearchView: View {
                 }
             }
 
-            if model.isLoadingMore {
-                HStack {
-                    Spacer()
-                    ProgressView(L10n.text("loading_more"))
-                    Spacer()
-                }
-                .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            } else if let message = model.paginationErrorMessage {
-                inlineRetry(message: message, offersVPNHelp: model.paginationOffersVPNHelp, action: loadMore)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-                    .listRowSeparator(.hidden)
-            }
+            resultsFooter
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, 0)
@@ -590,21 +547,7 @@ struct SearchView: View {
                     }
                 }
             }
-            if model.isLoadingMoreAlbums {
-                HStack {
-                    Spacer()
-                    ProgressView(L10n.text("loading_more"))
-                    Spacer()
-                }
-                .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            } else if let message = model.albumErrorMessage {
-                inlineRetry(message: message, offersVPNHelp: model.albumOffersVPNHelp, action: loadMoreAlbums)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            }
+            resultsFooter
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, 0)
@@ -637,27 +580,43 @@ struct SearchView: View {
                     }
                 }
             }
-            if model.isLoadingMorePlaylists {
-                HStack {
-                    Spacer()
-                    ProgressView(L10n.text("loading_more"))
-                    Spacer()
-                }
-                .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            } else if let message = model.playlistErrorMessage {
-                inlineRetry(message: message, offersVPNHelp: model.playlistOffersVPNHelp, action: loadMorePlaylists)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            }
+            resultsFooter
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, 0)
         .contentMargins(.top, 0, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    @ViewBuilder
+    private var resultsFooter: some View {
+        let presentation = model.presentation(for: scope)
+        if presentation.isLoading {
+            ProgressView(L10n.text("loading_more"))
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                         bottom: 6, trailing: PremiumLayout.screenPadding))
+        } else if let error = presentation.errorMessage, presentation.retryLoadsNextPage {
+            inlineRetry(
+                message: error,
+                offersVPNHelp: presentation.offersVPNHelp,
+                action: retrySelectedScope
+            )
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                     bottom: 6, trailing: PremiumLayout.screenPadding))
+            .listRowSeparator(.hidden)
+        } else if presentation.canLoadMore, presentation.errorMessage == nil {
+            // A filtered/duplicate-only page may leave the last row unchanged,
+            // so onAppear cannot be the only way to advance its cursor.
+            Button(L10n.text("features.load_more"), action: loadMoreInSelectedScope)
+                .buttonStyle(PremiumSecondaryButtonStyle())
+                .frame(maxWidth: .infinity, alignment: .center)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        }
     }
 
     private func inlineRetry(
@@ -784,6 +743,27 @@ struct SearchView: View {
         }
     }
 
+    private func retrySelectedScope() {
+        guard sessionStore.accessToken != nil else { return }
+        if model.presentation(for: scope).retryLoadsNextPage {
+            loadMoreInSelectedScope()
+        } else {
+            switch scope {
+            case .tracks, .artists: model.submit(operation: search)
+            case .albums: model.submitAlbums(operation: searchAlbums)
+            case .playlists: model.submitPlaylists(operation: searchPlaylists)
+            }
+        }
+    }
+
+    private func loadMoreInSelectedScope() {
+        switch scope {
+        case .tracks, .artists: loadMore()
+        case .albums: loadMoreAlbums()
+        case .playlists: loadMorePlaylists()
+        }
+    }
+
     private func loadAlbumsIfNeeded() {
         guard sessionStore.accessToken != nil, scope == .albums,
               model.needsAlbumSearch else { return }
@@ -852,7 +832,7 @@ struct SearchView: View {
                 needle.matches(playlist.title)
                     || (playlist.description.map(needle.matches) ?? false)
             }
-            nextOffset = page.nextOffset
+            nextOffset = page.nextOffset.flatMap { $0 > current ? $0 : nil }
             pagesRead += 1
         }
         return MusicPage(

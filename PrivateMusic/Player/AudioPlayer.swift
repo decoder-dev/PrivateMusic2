@@ -1080,7 +1080,11 @@ final class AudioPlayer {
     }
 
     func playPause() {
-        isPlaying ? pause() : resume()
+        if isPlaying || (isBuffering && playbackIntended) {
+            pause()
+        } else {
+            resume()
+        }
     }
 
     func resume() {
@@ -1173,6 +1177,7 @@ final class AudioPlayer {
         // the timer still fires with captured `autoplay: true` and starts the
         // track the user just stopped.
         cancelStreamRefresh()
+        isBuffering = false
         logPlayback("pause trackID=\(currentTrack?.id ?? "nil") elapsed=\(String(format: "%.1f", elapsedTime))")
         pausePreservingIntent()
     }
@@ -3380,7 +3385,7 @@ final class AudioPlayer {
         }
         activePlaybackURL = upcoming.url
         playbackURLStrategyTrackID = upcoming.track.id
-        resetProgressForTrackTransition()
+        resetProgressForTrackTransition(retainingCurrentItem: true)
         // The reset clears the loaded ids; set them afterwards or the clock
         // guard (`loadedTrackID == currentTrack?.id`) stalls progress.
         loadedTrackID = upcoming.track.id
@@ -3511,6 +3516,15 @@ final class AudioPlayer {
         lastNowPlayingDuration = duration
         nowPlaying.updatePlayback(elapsedTime: elapsedTime, rate: rate,
                                   duration: duration, intendsPlayback: isPlaying)
+    }
+
+    private func publishPendingTrackMetadata() {
+        guard loadedTrackID == nil, let track = currentTrack else { return }
+        nowPlaying.update(
+            track: track, elapsedTime: elapsedTime, rate: 0,
+            queueCount: queue.count, queueIndex: currentIndex ?? 0,
+            duration: duration, intendsPlayback: false
+        )
     }
 
     private func publishNowPlayingQueue() {
@@ -3646,6 +3660,7 @@ final class AudioPlayer {
         isPlaying = false
         isBuffering = true
         errorMessage = nil
+        publishPendingTrackMetadata()
         let position = elapsedTime
         let delay = StreamRecoveryDelayPolicy.delay(
             for: trigger,
@@ -3808,6 +3823,7 @@ final class AudioPlayer {
         let position = elapsedTime
         didAttemptStreamRefresh = true
         isBuffering = true
+        publishPendingTrackMetadata()
         streamRefreshGeneration += 1
         let generation = streamRefreshGeneration
         streamRefreshTask = Task { @MainActor [weak self] in
@@ -4384,9 +4400,32 @@ final class AudioPlayer {
         lastPersistedQueueSignature = signature
     }
 
-    private func resetProgressForTrackTransition() {
+    private func resetProgressForTrackTransition(retainingCurrentItem: Bool = false) {
         seekGeneration += 1
         pendingSeekGeneration = nil
+        playbackGeneration += 1
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        durationObservation?.invalidate()
+        durationObservation = nil
+        lastFailedItemIdentifier = nil
+        cancelStreamRecovery()
+        streamRecoveryAttempts = 0
+        stallStartedAt = nil
+
+        if !retainingCurrentItem {
+            // A new track may wait for a refreshed URL or may have no
+            // playable stream at all. Never leave the previous AVPlayerItem
+            // playing (or able to report its completion) with the new queue
+            // index already visible. Crossfade commits explicitly keep their
+            // incoming item and reattach duration observation afterwards.
+            cancelCrossfade()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            activePlaybackURL = nil
+            isPlaying = false
+            isBuffering = false
+        }
         loadedTrackID = nil
         loadedOfflineTrackID = nil
         updateElapsedTime(0, forceProgressPublish: true)

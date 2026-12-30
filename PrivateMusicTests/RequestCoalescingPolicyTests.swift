@@ -138,6 +138,17 @@ final class RequestCoalescingPolicyTests: XCTestCase {
         )
     }
 
+    func testDifferentUserAgentsCannotShareResponses() {
+        let form = body("access_token=test&offset=0")
+        let first = RequestCoalescingPolicy.key(path: "/method/audio.get", body: form,
+            retryPolicy: .transient, userAgent: "client-A")
+        let second = RequestCoalescingPolicy.key(path: "/method/audio.get", body: form,
+            retryPolicy: .transient, userAgent: "client-B")
+        XCTAssertNotEqual(first, second)
+        XCTAssertNotNil(first)
+        XCTAssertFalse(String(describing: first).contains("access_token=test"))
+    }
+
     func testAWriteHasNoKeyToShare() {
         XCTAssertNil(
             RequestCoalescingPolicy.key(

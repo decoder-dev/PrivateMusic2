@@ -16,3 +16,5 @@
 "now_playing_row" = "Сейчас играет";
 "play_from_queue" = "Играть этот трек";
 "spoken_metadata_0_1" = "%@, %@";
+"showing_last_known_track" = "Последние известные трек и позиция";
+"duration_unavailable" = "Длительность недоступна";

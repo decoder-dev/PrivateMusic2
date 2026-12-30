@@ -1046,3 +1046,5 @@
 "local_audio.unplayable" = "This file does not contain playable audio.";
 "local_audio.import_failed" = "Could not import “%@”: %@";
 "local_audio.unknown_artist" = "Unknown artist";
+"search.no_matches_yet" = "No matches so far";
+"search.continue_hint" = "There are more results to check. Continue searching.";

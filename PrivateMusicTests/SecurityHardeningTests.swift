@@ -41,7 +41,9 @@ final class SecurityHardeningTests: XCTestCase {
             "//evil.example/method/audio.get",
             "http://api.vk.ru/method/audio.get",
             "https://api.vk.ru@evil.example/x",
-            "https://user:pw@api.vk.ru/x"
+            "https://user:pw@api.vk.ru/x",
+            "https://api.vk.ru:8443/method/audio.get",
+            "//api.vk.ru:9443/method/audio.get"
         ] {
             XCTAssertNil(APIRequestPolicy.resolve(path: hostile, against: base), hostile)
         }
@@ -56,6 +58,14 @@ final class SecurityHardeningTests: XCTestCase {
         XCTAssertFalse(VKAPIRedirectPolicy.allowsRedirect(
             from: origin, to: URL(string: "http://api.vk.ru/")))
         XCTAssertFalse(VKAPIRedirectPolicy.allowsRedirect(from: origin, to: nil))
+        XCTAssertTrue(VKAPIRedirectPolicy.allowsRedirect(
+            from: origin, to: URL(string: "https://api.vk.ru:443/method/audio.get2")))
+        XCTAssertFalse(VKAPIRedirectPolicy.allowsRedirect(
+            from: origin, to: URL(string: "https://api.vk.ru:8443/method/audio.get2")))
+        XCTAssertFalse(VKAPIRedirectPolicy.allowsRedirect(
+            from: URL(string: "http://api.vk.ru/"), to: origin))
+        XCTAssertFalse(VKAPIRedirectPolicy.allowsRedirect(
+            from: origin, to: URL(string: "https://user:password@api.vk.ru/")))
     }
 
     // MARK: Log redaction
@@ -80,6 +90,20 @@ final class SecurityHardeningTests: XCTestCase {
             let redacted = AppLogRedaction.redact(line)
             XCTAssertFalse(redacted.contains(secret), redacted)
             XCTAssertTrue(redacted.contains("<redacted>"), redacted)
+        }
+    }
+
+    func testRedactionCoversVKWebSessionCookiesInFormsAndHistoricalLogs() {
+        let names = ["remixsid", "remixsid6", "remixnsid", "remixdsid", "session_id", "refresh_cookie"]
+        for name in names {
+            let form = AppLogRedaction.describeForm([name: "FAKE-SECRET", "v": "5.199"])
+            XCTAssertFalse(form.contains("FAKE-SECRET"), name)
+            XCTAssertTrue(form.contains("v=5.199"))
+            let line = AppLogRedaction.redact("\(name)=FAKE-SECRET; remixlang=0")
+            XCTAssertFalse(line.contains("FAKE-SECRET"), name)
+            XCTAssertTrue(line.contains("remixlang=0"))
+            let json = AppLogRedaction.redact("{\"\(name)\":\"FAKE-SECRET\"}")
+            XCTAssertFalse(json.contains("FAKE-SECRET"), name)
         }
     }
 

@@ -220,6 +220,31 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
     }
 }
 
+/// Watch-only presentation rules shared with the phone's unit tests.
+enum WatchProgressPresentation {
+    static func elapsed(
+        state: WatchRemoteState, reachable: Bool, at date: Date
+    ) -> TimeInterval {
+        // A disconnected snapshot is historical, not a live media clock.
+        let position = reachable ? state.displayedElapsed(at: date) : state.elapsed
+        return clamped(position, duration: state.duration)
+    }
+
+    static func clamped(_ elapsed: TimeInterval, duration: TimeInterval) -> TimeInterval {
+        guard elapsed.isFinite, duration.isFinite else { return 0 }
+        return min(max(elapsed, 0), max(duration, 0))
+    }
+
+    static func seekTarget(
+        _ seconds: TimeInterval, expectedTrackID: String?,
+        state: WatchRemoteState, reachable: Bool
+    ) -> TimeInterval? {
+        guard reachable, let expectedTrackID, state.trackID == expectedTrackID,
+              state.duration.isFinite, state.duration > 0, seconds.isFinite else { return nil }
+        return clamped(seconds, duration: state.duration)
+    }
+}
+
 struct WatchRemoteCommandEnvelope: Codable, Equatable, Sendable {
     let command: WatchRemoteCommand
     let issuedAt: Date

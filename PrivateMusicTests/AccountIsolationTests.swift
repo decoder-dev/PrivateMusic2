@@ -127,6 +127,91 @@ final class AccountIsolationTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testPendingWipeAttemptsBothRecordsAndNewLoginSurvivesRestart() throws {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = MemoryKeychainStore()
+        let store = SessionStore(keychain: storage, defaults: defaults)
+        try connect(store, user: 1, token: "aaaaaaaaaaaaaaaa")
+        storage.failedDeletes = ["vk-session-v2", "vk-profile-v1"]
+        store.logout()
+        XCTAssertNil(store.session)
+        XCTAssertTrue(defaults.bool(forKey: "session.pendingWipe"))
+
+        // Simulate the app restarting with only the session item still locked.
+        storage.failedDeletes = ["vk-session-v2"]
+        storage.deleteAttempts.removeAll()
+        let restored = SessionStore(keychain: storage, defaults: defaults)
+        XCTAssertNil(restored.session)
+        XCTAssertTrue(storage.deleteAttempts.contains("vk-profile-v1"))
+        XCTAssertNil(try storage.load(UserProfile.self, account: "vk-profile-v1"))
+        XCTAssertTrue(defaults.bool(forKey: "session.pendingWipe"))
+
+        XCTAssertThrowsError(try connect(restored, user: 2, token: "bbbbbbbbbbbbbbbb"))
+        XCTAssertNil(restored.session)
+        storage.failedDeletes.removeAll()
+        try connect(restored, user: 2, token: "bbbbbbbbbbbbbbbb")
+        XCTAssertFalse(defaults.bool(forKey: "session.pendingWipe"))
+        let relaunched = SessionStore(keychain: storage, defaults: defaults)
+        XCTAssertEqual(relaunched.accessToken, "bbbbbbbbbbbbbbbb")
+        XCTAssertEqual(relaunched.resolvedOfflineAccountID, 2)
+    }
+
+    func testFailedIdentityPersistenceDoesNotPublishConflictingProfile() throws {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let storage = MemoryKeychainStore()
+        let store = SessionStore(keychain: storage, defaults: defaults)
+        try connect(store, user: 1, token: "aaaaaaaaaaaaaaaa")
+        let revision = store.accountRevision
+        storage.failedSaves = ["vk-session-v2"]
+        let differentProfile = UserProfile(id: 2, firstName: "Other", lastName: "", photoURL: nil)
+        XCTAssertFalse(store.setProfile(differentProfile, matchingAccessToken: "aaaaaaaaaaaaaaaa"))
+        XCTAssertEqual(store.profile?.id, 1)
+        XCTAssertEqual(store.resolvedOfflineAccountID, 1)
+        XCTAssertEqual(store.accountRevision, revision)
+        XCTAssertEqual(try storage.load(UserProfile.self, account: "vk-profile-v1")?.id, 1)
+        XCTAssertNotNil(store.errorMessage)
+    }
+
+    func testWebSessionRejectsMismatchedTokenIdentity() throws {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SessionStore(keychain: MemoryKeychainStore(), defaults: defaults)
+        let result = webResult(user: 1)
+        let differentProfile = UserProfile(id: 2, firstName: "Other", lastName: "", photoURL: nil)
+        XCTAssertThrowsError(try store.updateWebSession(result, profile: differentProfile)) {
+            XCTAssertEqual($0 as? APIError, .unauthorized)
+        }
+        XCTAssertNil(store.session)
+    }
+
+    func testWebRecoveryMustNotSwitchAccountButExplicitLoginMay() throws {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SessionStore(keychain: MemoryKeychainStore(), defaults: defaults)
+        try connect(store, user: 1, token: "aaaaaaaaaaaaaaaa")
+        let result = webResult(user: 2)
+        let profile = UserProfile(id: 2, firstName: "Other", lastName: "", photoURL: nil)
+        XCTAssertThrowsError(try store.updateWebSession(result, profile: profile, expectedAccountID: 1)) {
+            XCTAssertEqual($0 as? APIError, .unauthorized)
+        }
+        XCTAssertEqual(store.accessToken, "aaaaaaaaaaaaaaaa")
+        XCTAssertEqual(store.resolvedOfflineAccountID, 1)
+
+        try store.updateWebSession(result, profile: profile)
+        XCTAssertEqual(store.resolvedOfflineAccountID, 2)
+    }
+
+    private func webResult(user: Int) -> VKWebAuthResult {
+        VKWebAuthResult(accessToken: "bbbbbbbbbbbbbbbb", userID: user, expiresAt: nil,
+            apiUserAgent: "test-agent", refreshCookie: "test-cookie", webUserAgent: "test-web-agent")
+    }
+
     func testMusicContextNeverReturnsAnotherTokensOwner() async {
         let context = VKMusicContext(userID: 1, accessToken: "A")
         let first = await context.userID(for: "A")
@@ -144,8 +229,14 @@ final class AccountIsolationTests: XCTestCase {
 /// Each test owns its storage; unsigned simulator tests never touch Keychain.
 private final class MemoryKeychainStore: KeychainStoring {
     private var values: [String: Data] = [:]
+    var failedDeletes = Set<String>()
+    var failedSaves = Set<String>()
+    var deleteAttempts: [String] = []
+
+    private enum Failure: Error { case inaccessible }
 
     func save<Value: Codable>(_ value: Value, account: String) throws {
+        guard !failedSaves.contains(account) else { throw Failure.inaccessible }
         values[account] = try JSONEncoder().encode(value)
     }
 
@@ -155,6 +246,8 @@ private final class MemoryKeychainStore: KeychainStoring {
     }
 
     func delete(account: String) throws {
+        deleteAttempts.append(account)
+        guard !failedDeletes.contains(account) else { throw Failure.inaccessible }
         values.removeValue(forKey: account)
     }
 }

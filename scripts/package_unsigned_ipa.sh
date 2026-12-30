@@ -36,7 +36,16 @@ if ! command -v zip >/dev/null 2>&1; then
 fi
 
 work_dir="$(mktemp -d)"
-trap 'rm -rf "$work_dir"' EXIT
+# Stage the archive beside its destination so a failed validation cannot
+# replace an existing valid output, and the final rename is on one filesystem.
+stage_dir=""
+cleanup() {
+  rm -rf "$work_dir"
+  if [[ -n "$stage_dir" ]]; then rm -rf "$stage_dir"; fi
+}
+trap cleanup EXIT
+stage_dir="$(mktemp -d "$(dirname "$output_path")/.privatemusic-ipa.XXXXXXXX")"
+staged_path="$stage_dir/package.ipa"
 
 mkdir -p "$work_dir/Payload"
 # Avoid AppleDouble / resource-fork sidecars that break third-party unzippers.
@@ -55,18 +64,19 @@ fi
 find "$work_dir/Payload" -name '.DS_Store' -delete 2>/dev/null || true
 find "$work_dir/Payload" -name '._*' -delete 2>/dev/null || true
 
-rm -f "$output_path"
 (
   cd "$work_dir"
   # Apple unsigned IPA recipe (see .ipa on Wikipedia):
   # store compression, preserve symlinks, recurse Payload/.
   # Info-ZIP writes Payload/ directory entries + S_IFREG/S_IFDIR attrs.
-  zip -0 -y -q -r "$output_path" Payload
+  zip -0 -y -q -r "$staged_path" Payload
 )
 
-unzip -t "$output_path" >/dev/null
+unzip -t "$staged_path" >/dev/null
 
-python3 - "$output_path" "$strip_watch" <<'PY'
+python3 - "$staged_path" "$strip_watch" <<'PY'
+import plistlib
+import stat
 import sys
 import zipfile
 
@@ -110,8 +120,28 @@ with zipfile.ZipFile(path) as archive:
             "IPA must contain exactly one Payload/*.app/ directory entry, "
             f"found {app_dirs!r}"
         )
-    if not any(name.endswith(".app/Info.plist") for name in names):
-        raise SystemExit("IPA is missing application Info.plist")
+    def validate_app(prefix: str) -> None:
+        plist_name = prefix + "Info.plist"
+        if plist_name not in names:
+            raise SystemExit(f"IPA is missing {plist_name}")
+        try:
+            plist = plistlib.loads(archive.read(plist_name))
+        except (plistlib.InvalidFileException, ValueError, TypeError) as error:
+            raise SystemExit(f"Invalid application Info.plist: {plist_name}: {error}") from error
+        executable = plist.get("CFBundleExecutable") if isinstance(plist, dict) else None
+        if (not isinstance(executable, str) or not executable or executable in {".", ".."}
+                or "/" in executable or "\\" in executable):
+            raise SystemExit(f"Invalid CFBundleExecutable in {plist_name}")
+        executable_name = prefix + executable
+        try:
+            info = archive.getinfo(executable_name)
+        except KeyError:
+            raise SystemExit(f"IPA is missing executable {executable_name}") from None
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if info.is_dir() or info.file_size == 0 or not stat.S_ISREG(mode) or not (mode & 0o111):
+            raise SystemExit(f"Invalid application executable: {executable_name}")
+
+    validate_app(app_dirs[0])
     if any("/Watch/" in name for name in names):
         raise SystemExit(
             "IPA contains legacy Watch/ content; watchOS requires PlugIns/"
@@ -137,13 +167,7 @@ with zipfile.ZipFile(path) as archive:
                 "IPA is missing exactly one embedded PrivateMusicWatch app"
             )
         watch_prefix = next(iter(watch_prefixes))
-        if not any(
-            name.startswith(watch_prefix)
-            and name != watch_prefix + "Info.plist"
-            and not name.endswith("/")
-            for name in names
-        ):
-            raise SystemExit("embedded Watch app has no payload files")
+        validate_app(watch_prefix)
 
     # Info-ZIP sets S_IFREG (0o100000) on files; reject broken attrs.
     bad_attrs = []
@@ -160,4 +184,5 @@ with zipfile.ZipFile(path) as archive:
         )
 PY
 
+mv -f "$staged_path" "$output_path"
 echo "Created $output_path"

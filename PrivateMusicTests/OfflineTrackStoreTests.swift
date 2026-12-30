@@ -29,6 +29,73 @@ final class OfflineTrackStoreTests: XCTestCase {
         XCTAssertNotNil(restored.localURL(for: track))
     }
 
+    func testMissingFileIsDownloadedAgainWithoutLosingManualRetention() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OfflineTrackStore(
+            rootURL: root,
+            downloadService: makeDownloadService(),
+            downloadCoordinator: DownloadCoordinator()
+        )
+        let track = makeTrack()
+        store.configure(accountID: 42)
+        try await store.download(track, userAgent: nil)
+        let url = try XCTUnwrap(store.localURL(for: track))
+        try FileManager.default.removeItem(at: url)
+        XCTAssertTrue(store.contains(track))
+        XCTAssertNil(store.localURL(for: track))
+
+        try await store.download(track, userAgent: nil, retention: .automaticCache)
+
+        XCTAssertNotNil(store.localURL(for: track))
+        XCTAssertEqual(store.record(for: track)?.resolvedRetention, .manual)
+        XCTAssertEqual(store.downloadedTrackCount, 1)
+    }
+
+    func testAccountRoundTripCannotJoinOlderDownload() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let started = expectation(description: "old response started")
+        started.assertForOverFulfill = false
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineURLProtocol.self]
+        OfflineURLProtocol.handler = { request in
+            started.fulfill()
+            Thread.sleep(forTimeInterval: 0.2)
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "audio/mpeg", "Content-Length": "8"]
+            )!
+            return (response, Data("ID3audio".utf8))
+        }
+        let store = OfflineTrackStore(
+            rootURL: root,
+            downloadService: TrackShareService(session: URLSession(configuration: config)),
+            downloadCoordinator: DownloadCoordinator()
+        )
+        let track = makeTrack()
+        store.configure(accountID: 42)
+        let old = Task { @MainActor in
+            try await store.download(track, userAgent: nil)
+        }
+        await fulfillment(of: [started], timeout: 1)
+        store.configure(accountID: 7)
+        store.configure(accountID: 42)
+        let current = Task { @MainActor in
+            try await store.download(track, userAgent: nil)
+        }
+
+        do {
+            try await old.value
+            XCTFail("An old account generation must not complete successfully")
+        } catch is CancellationError {}
+
+        try await current.value
+        XCTAssertTrue(store.downloadingTrackIDs.isEmpty)
+        XCTAssertNotNil(store.localURL(for: track))
+    }
+
     func testAccountsAreIsolatedAndRemovalDeletesFile() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

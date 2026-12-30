@@ -6,6 +6,7 @@ import Foundation
 final class OfflineManifestWriteQueue: @unchecked Sendable {
     private let queue = DispatchQueue(label: "PrivateMusic.OfflineManifestWriter")
 
+    @MainActor
     func write<Record: Encodable & Sendable>(
         _ records: [Record],
         to url: URL
@@ -197,6 +198,10 @@ final class OfflineTrackStore {
     private let manifestWriter = OfflineManifestWriteQueue()
     private let artworkByteCountProvider: () -> Int64
     private var activeAccountID: Int?
+    // Changes on every account switch, including A → B → A. Work started
+    // under an old configuration must never hydrate a later session.
+    private var accountGeneration = UUID()
+    private var downloadSubscribers: [String: Set<UUID>] = [:]
     private var protectedTrackIDProvider: (() -> String?)?
     private var isSaveScheduled = false
     private var hasPendingSave = false
@@ -259,6 +264,8 @@ final class OfflineTrackStore {
             }
         }
         activeAccountID = accountID
+        accountGeneration = UUID()
+        downloadSubscribers.removeAll()
         downloadingTrackIDs.removeAll()
         let loaded = loadManifest()
         records = loaded.records
@@ -380,7 +387,10 @@ final class OfflineTrackStore {
         guard let accountID = activeAccountID else {
             throw APIError.unauthorized
         }
-        if contains(track) {
+        try Task.checkCancellation()
+        // The metadata can outlive an evicted/deleted file. Membership alone
+        // does not establish that the track is available for offline use.
+        if localURL(for: track) != nil {
             if retention == .manual,
                var record = records[track.id],
                record.resolvedRetention == .automaticCache {
@@ -390,17 +400,35 @@ final class OfflineTrackStore {
             }
             return
         }
+        let generation = accountGeneration
+        let subscriber = UUID()
+        downloadSubscribers[track.id, default: []].insert(subscriber)
         downloadingTrackIDs.insert(track.id)
-        defer { downloadingTrackIDs.remove(track.id) }
-        try await downloadCoordinator.download(id: track.id) { [weak self] in
+        defer {
+            if accountGeneration == generation {
+                downloadSubscribers[track.id]?.remove(subscriber)
+                if downloadSubscribers[track.id]?.isEmpty == true {
+                    downloadSubscribers.removeValue(forKey: track.id)
+                    downloadingTrackIDs.remove(track.id)
+                }
+            }
+        }
+        // Downloads with the same track ID in different account generations
+        // cannot safely coalesce; they write to different library snapshots.
+        let coordinatorID = "\(generation.uuidString):\(track.id)"
+        let requestedRetention: OfflineTrackRetention =
+            records[track.id]?.resolvedRetention == .manual ? .manual : retention
+        try await downloadCoordinator.download(id: coordinatorID) { [weak self] in
             guard let self else { throw CancellationError() }
             try await self.performDownload(
                 track,
                 accountID: accountID,
+                generation: generation,
                 userAgent: userAgent,
-                retention: retention
+                retention: requestedRetention
             )
         }
+        guard accountGeneration == generation else { throw CancellationError() }
         // A manual request may have joined an automatic-cache request already
         // running in DownloadCoordinator. In that case the shared operation
         // stores the automatic retention, so honor the stronger caller intent
@@ -418,6 +446,7 @@ final class OfflineTrackStore {
     private func performDownload(
         _ track: Track,
         accountID: Int,
+        generation: UUID,
         userAgent: String?,
         retention: OfflineTrackRetention
     ) async throws {
@@ -427,12 +456,13 @@ final class OfflineTrackStore {
         for attempt in 0..<maxRetries {
             try Task.checkCancellation()
             do {
-                guard activeAccountID == accountID else {
+                guard activeAccountID == accountID, accountGeneration == generation else {
                     throw CancellationError()
                 }
                 try await downloadPreparedAudioFile(
                     track,
                     accountID: accountID,
+                    generation: generation,
                     userAgent: userAgent,
                     retention: retention
                 )
@@ -461,6 +491,7 @@ final class OfflineTrackStore {
     private func downloadPreparedAudioFile(
         _ track: Track,
         accountID: Int,
+        generation: UUID,
         userAgent: String?,
         retention: OfflineTrackRetention
     ) async throws {
@@ -471,7 +502,8 @@ final class OfflineTrackStore {
         )
         let temporaryURL = payload.fileURL
         defer { Task { await downloadService.removeExportedFile(payload) } }
-        guard activeAccountID == accountID else {
+        try Task.checkCancellation()
+        guard activeAccountID == accountID, accountGeneration == generation else {
             throw CancellationError()
         }
 
@@ -576,11 +608,15 @@ final class OfflineTrackStore {
         do {
             try await persistNow()
         } catch {
-            // Rollback: never leave a file without metadata.
-            records.removeValue(forKey: track.id)
-            try? fileManager.removeItem(at: trackDirectory)
+            // A switch during persistence must not roll back a record or
+            // file which belongs to a newer account generation.
+            if accountGeneration == generation {
+                records.removeValue(forKey: track.id)
+                try? fileManager.removeItem(at: trackDirectory)
+            }
             throw error
         }
+        guard accountGeneration == generation else { throw CancellationError() }
         refreshAuxiliaryUsage()
     }
 
@@ -631,14 +667,16 @@ final class OfflineTrackStore {
     /// waits for in-flight downloads (playlist, manual and automatic all share
     /// the coordinator), then removes files, reconciles and reopens the queue.
     func removeAll() async {
+        let generation = accountGeneration
         downloadCoordinator.cancelAll()
+        defer { downloadCoordinator.unblockQueue() }
         await downloadCoordinator.waitUntilIdle()
+        guard accountGeneration == generation else { return }
         let tracks = records.values.map(\.track)
         for track in tracks {
             remove(track)
         }
         reconcile()
-        downloadCoordinator.unblockQueue()
     }
 
     /// Reconciles records against the real file system: drops metadata whose
@@ -743,7 +781,9 @@ final class OfflineTrackStore {
     /// Immediate off-main encode + write of the current snapshot. Throws so
     /// callers can roll back a just-committed file (defect 19).
     private func persistNow() async throws {
+        let generation = accountGeneration
         try await flushDeferredManifestWrites()
+        guard accountGeneration == generation else { throw CancellationError() }
         guard let directory = accountDirectory,
               let manifestURL else {
             throw APIError.unauthorized

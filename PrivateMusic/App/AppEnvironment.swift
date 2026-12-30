@@ -830,7 +830,11 @@ final class AppEnvironment {
                     return latestSession.accessToken
                 }
 
-                try sessionStore.updateWebSession(result, profile: profile)
+                try sessionStore.updateWebSession(
+                    result,
+                    profile: profile,
+                    expectedAccountID: baselineSession.userID
+                )
                 // Every stream URL already queued was signed by the token
                 // this exchange just replaced, so they are all dead. Say so
                 // now rather than letting the player discover it one 404 at

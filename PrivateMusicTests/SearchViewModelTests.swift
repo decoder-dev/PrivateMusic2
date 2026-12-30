@@ -252,6 +252,96 @@ final class SearchViewModelTests: XCTestCase {
         )
     }
 
+    func testCategoryStatusDoesNotLeakAcrossHiddenSearches() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "music"
+        model.submit { _, _, _ in throw APIError.timedOut }
+        model.submitAlbums { _, _, _ in
+            MusicPage(items: [Album(id: 1, ownerID: 10, title: "Test", count: 1)],
+                      totalCount: 1, nextOffset: nil)
+        }
+        model.submitPlaylists { _, _, _ in Self.playlistPage(items: []) }
+        await waitUntil { !model.isLoading && !model.isLoadingAlbums && !model.isLoadingPlaylists }
+
+        guard case .failure = model.presentation(for: .tracks).state else {
+            return XCTFail("Track failure should still be visible with an album result")
+        }
+        XCTAssertTrue(model.presentation(for: .tracks).offersVPNHelp)
+        guard case .failure = model.presentation(for: .artists).state else {
+            return XCTFail("Artists derive from tracks; surface the same failed request")
+        }
+        XCTAssertEqual(model.presentation(for: .albums).state, .results)
+        XCTAssertNil(model.presentation(for: .albums).errorMessage)
+        XCTAssertFalse(model.presentation(for: .albums).offersVPNHelp)
+        XCTAssertEqual(model.presentation(for: .playlists).state, .empty)
+
+        model.query = "another"
+        // This is the frame before SwiftUI schedules the new search.
+        XCTAssertNotEqual(model.presentation(for: .albums).state, .results)
+        XCTAssertNil(model.presentation(for: .tracks).errorMessage)
+    }
+
+    func testEmptyPlaylistPageCanContinueAndRetryTheSameCursor() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "test"
+        model.submitPlaylists { _, _, _ in Self.playlistPage(items: [], nextOffset: 500) }
+        await waitUntil { !model.isLoadingPlaylists }
+        XCTAssertEqual(model.presentation(for: .playlists).state, .empty)
+        XCTAssertTrue(model.presentation(for: .playlists).canLoadMore)
+
+        await model.loadMorePlaylists { _, offset, _ in
+            XCTAssertEqual(offset, 500)
+            throw APIError.timedOut
+        }
+        let failure = model.presentation(for: .playlists)
+        guard case .failure = failure.state else { return XCTFail("Page failure not shown") }
+        XCTAssertTrue(failure.retryLoadsNextPage)
+        XCTAssertTrue(failure.canLoadMore)
+        XCTAssertTrue(failure.offersVPNHelp)
+
+        await model.loadMorePlaylists { _, offset, _ in
+            XCTAssertEqual(offset, 500)
+            return Self.playlistPage(items: [Self.playlist(id: 12, title: "Mock")])
+        }
+        let success = model.presentation(for: .playlists)
+        XCTAssertEqual(success.state, .results)
+        XCTAssertNil(success.errorMessage)
+        XCTAssertFalse(success.canLoadMore)
+        XCTAssertFalse(success.retryLoadsNextPage)
+    }
+
+    func testCollectionLoadingStateIsScopedAndCancellationIsNotAnError() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "test"
+        var pending: CheckedContinuation<MusicPage<Album>, Never>?
+        model.submit { _, _, _ in Self.page(items: [Self.track(id: 1)]) }
+        model.submitAlbums { _, _, _ in
+            await withCheckedContinuation { pending = $0 }
+        }
+        await waitUntil { !model.isLoading && pending != nil }
+        XCTAssertEqual(model.presentation(for: .tracks).state, .results)
+        XCTAssertEqual(model.presentation(for: .albums).state, .loading)
+        XCTAssertFalse(model.needsAlbumSearch, "Switching back must not restart an in-flight request")
+        if let pending {
+            pending.resume(returning: MusicPage(items: [], totalCount: 0, nextOffset: nil))
+        } else {
+            XCTFail("Album operation did not start")
+        }
+        await waitUntil { !model.isLoadingAlbums }
+        XCTAssertEqual(model.presentation(for: .albums).state, .empty)
+
+        model.submitPlaylists { _, _, _ in throw URLError(.cancelled) }
+        await waitUntil { !model.isLoadingPlaylists }
+        XCTAssertFalse(model.presentation(for: .playlists).isLoading)
+        XCTAssertNil(model.presentation(for: .playlists).errorMessage)
+    }
+
     private func makeModel(
         debounce: Duration = .milliseconds(10)
     ) -> (
