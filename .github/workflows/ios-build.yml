@@ -26,21 +26,6 @@ permissions:
   contents: read
 
 jobs:
-  lint:
-    name: SwiftLint
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install SwiftLint
-        run: brew install swiftlint
-
-      - name: Lint
-        run: swiftlint lint --reporter github-actions-logging
-
   native:
     name: Rust native core
     runs-on: ubuntu-latest
@@ -56,9 +41,9 @@ jobs:
         run: cargo test --release --locked --manifest-path native/Cargo.toml
 
   test:
-    name: Unit tests (Xcode 26.5)
+    name: SwiftLint and unit tests (Xcode 26.5)
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,6 +58,14 @@ jobs:
           python3 scripts/validate_localizations.py
           python3 scripts/validate_artwork.py
           python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      # Run the unchanged lint gate on the same hosted macOS runner as XCTest.
+      # A separate lint runner repeatedly never acquired a runner.
+      - name: Install SwiftLint
+        run: brew install swiftlint
+
+      - name: Lint
+        run: swiftlint lint --reporter github-actions-logging
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -167,7 +160,7 @@ jobs:
 
   build:
     name: Build IPA (Xcode 27)
-    needs: [lint, test, native]
+    needs: [test, native]
     runs-on: xcode-27
     timeout-minutes: 60
     outputs:
@@ -293,6 +286,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Private Music ')) ||
       (github.event_name == 'workflow_dispatch' && inputs.create_release == true && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -304,6 +298,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # A main push is eligible only when its explicit commit subject exactly
+      # names the version resolved by the verified build; ordinary pushes do not publish.
+      - name: Validate explicit main release intent
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%s)" = "Release Private Music $VERSION"
 
       - name: Download verified build artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
