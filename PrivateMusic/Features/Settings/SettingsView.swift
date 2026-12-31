@@ -695,6 +695,8 @@ struct PlayerAudioSettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
+                PlaybackSpeedControls()
+
                 Toggle(
                     isOn: $settings.crossfadeEnabled
                 ) {
@@ -817,6 +819,7 @@ struct PlayerAudioSettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             }
+            HeadphoneCrossfeedSection(onProcessingEnabled: showProcessingRouteHint)
         }
         .labelStyle(AccentIconLabelStyle())
         .background(ThemeBackground())
@@ -862,6 +865,8 @@ struct EqualizerSettingsView: View {
     @State private var showRouteHint = false
     @State private var routeHintToken = UUID()
     @State private var audioPresetTransfer = AudioPresetTransferState()
+    @State private var audioPresetLibrary = AudioPresetLibraryStore.shared
+    @State private var audioPresetActions = AudioPresetLibraryActions()
 
     private let frequencies = [
         "31", "62", "125", "250", "500",
@@ -908,10 +913,20 @@ struct EqualizerSettingsView: View {
                 }
             }
 
-            AudioPresetFileSection(
+            AudioPresetLibrarySection(
+                library: audioPresetLibrary,
+                actions: audioPresetActions,
                 transfer: audioPresetTransfer,
                 onProcessingEnabled: showProcessingRouteHint
             )
+
+            AudioPresetFileSection(
+                transfer: audioPresetTransfer,
+                onProcessingEnabled: showProcessingRouteHint,
+                onSaveImported: { audioPresetActions.beginSave($0, imported: true) }
+            )
+
+            HeadphoneCrossfeedSection(onProcessingEnabled: showProcessingRouteHint)
 
             Section(L10n.text("preamp")) {
                 VStack(spacing: 5) {
@@ -984,6 +999,11 @@ struct EqualizerSettingsView: View {
         .background(ThemeBackground())
         .navigationTitle(L10n.text("equalizer"))
         .modifier(AudioPresetFilePresentation(transfer: audioPresetTransfer))
+        .modifier(AudioPresetLibraryPresentation(
+            actions: audioPresetActions,
+            library: audioPresetLibrary,
+            transfer: audioPresetTransfer
+        ))
         .audioProcessingRouteHintOverlay(isPresented: $showRouteHint)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {

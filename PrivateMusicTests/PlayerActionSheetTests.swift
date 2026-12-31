@@ -222,6 +222,25 @@ final class PlayerSleepTimerTests: XCTestCase {
         XCTAssertNil(player.sleepTimerMode)
     }
 
+    func testTimedSleepTimerExtensionPreservesDeadlineAndOtherModes() throws {
+        let suite = "PlayerSleepTimerExtension.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let player = AudioPlayer(settings: AppSettings(defaults: defaults),
+                                 historyStore: ListeningHistoryStore(defaults: defaults), defaults: defaults)
+        XCTAssertFalse(player.extendSleepTimer(byMinutes: 10))
+        player.scheduleSleepTimer(minutes: 15)
+        let initial = try XCTUnwrap(player.sleepTimerEndDate)
+        XCTAssertTrue(player.extendSleepTimer(byMinutes: 10))
+        let extended = try XCTUnwrap(player.sleepTimerEndDate)
+        XCTAssertEqual(extended.timeIntervalSince(initial), 600, accuracy: 0.01)
+        XCTAssertEqual(player.sleepTimerMode, .afterMinutes(25))
+        player.scheduleSleepTimer(.endOfTrack)
+        XCTAssertFalse(player.extendSleepTimer(byMinutes: 10))
+        XCTAssertEqual(player.sleepTimerMode, .endOfTrack)
+        player.cancelSleepTimer()
+    }
+
     func testEndOfTrackAndEndOfQueueModesHaveNoCountdownDate() throws {
         let suite = "PlayerSleepTimerModes.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

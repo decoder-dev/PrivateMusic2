@@ -45,10 +45,27 @@ enum PlaybackOutputToneProfile: Equatable {
         return resolve(outputPortTypes: ports)
     }
 
+    /// Crossfeed is a headphone preference, not speaker processing. Require
+    /// a single active wired headphone port or a Bluetooth stereo device with
+    /// an explicit headphone name. Unknown or multiple routes, HFP (telephony),
+    /// USB and AirPlay bypass it.
+    static func allowsHeadphoneCrossfeed(outputs: [(port: AVAudioSession.Port, name: String)]) -> Bool {
+        outputs.count == 1 && outputs.allSatisfy { output in
+            output.port == .headphones
+                || ((output.port == .bluetoothA2DP || output.port == .bluetoothLE)
+                    && looksLikeHeadphones(output.name)
+                    && !crossfeedNonHeadphoneMarkers.contains(where: { output.name.lowercased().contains($0) }))
+        }
+    }
+
     static func looksLikeHeadphones(_ name: String) -> Bool {
         let lowered = name.lowercased()
         return headphoneNameMarkers.contains { lowered.contains($0) }
     }
+
+    private static let crossfeedNonHeadphoneMarkers = [
+        "speaker", "soundbar", "boombox", "party", "колонк", "саундбар"
+    ]
 
     private static let headphoneNameMarkers = [
         "airpods", "buds", "earbuds", "earphone", "headphone", "headset",

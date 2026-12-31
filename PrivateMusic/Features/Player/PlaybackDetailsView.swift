@@ -4,6 +4,14 @@ struct PlaybackDetailsView: View {
     @Environment(\.dismiss) private var dismiss
     let track: Track
     let snapshot: PlaybackDetailsSnapshot?
+    let localFileURL: URL?
+    @State private var localFormat: LocalAudioFormatDetails? = nil
+
+    init(track: Track, snapshot: PlaybackDetailsSnapshot?, localFileURL: URL? = nil) {
+        self.track = track
+        self.snapshot = snapshot
+        self.localFileURL = localFileURL
+    }
 
     var body: some View {
         NavigationStack {
@@ -36,6 +44,18 @@ struct PlaybackDetailsView: View {
                 } footer: {
                     Text(L10n.text("player.details_snapshot"))
                 }
+                if let localFormat {
+                    Section(L10n.text("player.local_format")) {
+                        LabeledContent(L10n.text("player.codec"), value: localFormat.codec ?? unavailable)
+                        LabeledContent(L10n.text("player.sample_rate"), value: localFormat.sampleRateHz.map {
+                            L10n.format("player.sample_rate_hz", $0)
+                        } ?? unavailable)
+                        LabeledContent(L10n.text("player.channels"), value: localFormat.channels.map { String($0) } ?? unavailable)
+                        LabeledContent(L10n.text("player.source_bit_depth"), value: localFormat.sourceBitDepth.map {
+                            L10n.format("player.bit_depth_bits", $0)
+                        } ?? unavailable)
+                    }
+                }
             }
             .scrollContentBackground(.hidden)
             .background(ThemeBackground())
@@ -48,6 +68,14 @@ struct PlaybackDetailsView: View {
             }
         }
         .presentationDragIndicator(.visible)
+        .task(id: localFileURL) {
+            localFormat = nil
+            guard let localFileURL else { return }
+            let reader = Task.detached(priority: .utility) { LocalAudioFormatReader.read(from: localFileURL) }
+            let format = await withTaskCancellationHandler { await reader.value } onCancel: { reader.cancel() }
+            guard !Task.isCancelled else { return }
+            localFormat = format
+        }
     }
 
     private var unavailable: String { L10n.text("player.details_unavailable") }

@@ -73,6 +73,10 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Prepare required iOS 26.5 simulator
+        id: simulator
+        run: python3 scripts/ensure_ci_simulator.py
+
       - name: Run unit tests
         run: |
           set -o pipefail
@@ -80,7 +84,7 @@ jobs:
             -project PrivateMusic.xcodeproj \
             -scheme PrivateMusic \
             -destination \
-              "platform=iOS Simulator,name=iPhone 17 Pro,OS=26.5" \
+              "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
             -destination-timeout 120 \
             -parallel-testing-enabled NO \
             -retry-tests-on-failure \

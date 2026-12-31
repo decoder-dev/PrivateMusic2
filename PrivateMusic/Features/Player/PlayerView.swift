@@ -1070,7 +1070,8 @@ struct PlayerView: View {
     }
 
     private func handleAirPlayRoutePickerOpened() {
-        guard settings.equalizerEnabled || settings.spatialAudioEnabled else {
+        guard settings.equalizerEnabled || settings.spatialAudioEnabled
+            || (settings.headphoneCrossfeedEnabled && player.crossfeedRouteAvailable) else {
             return
         }
         showProcessingRouteHint()
@@ -1650,6 +1651,14 @@ struct PlayerActionsSheet: View {
                                 playbackDetails = player.playbackDetailsSnapshot(for: track.id)
                                 showsPlaybackDetails = true
                             }
+                            if LocalLongFormSeekPolicy.offersSkip(isLocal: track.isLocal, duration: track.duration) {
+                                actionTile("player.back_thirty", systemImage: "gobackward.30") {
+                                    seekLocalLongForm(by: -LocalLongFormSeekPolicy.step)
+                                }
+                                actionTile("player.forward_thirty", systemImage: "goforward.30") {
+                                    seekLocalLongForm(by: LocalLongFormSeekPolicy.step)
+                                }
+                            }
                         }
 
                         sectionTitle("track_actions")
@@ -1704,6 +1713,8 @@ struct PlayerActionsSheet: View {
                             .foregroundStyle(.secondary)
                             .padding(.bottom, 8)
 
+                        PlaybackSpeedControls()
+                            .padding(.bottom, 8)
                         audioControls
                     }
                     .padding(.horizontal, PremiumLayout.screenPadding)
@@ -1722,7 +1733,7 @@ struct PlayerActionsSheet: View {
             TrackShareCardSheet(track: track)
         }
         .sheet(isPresented: $showsPlaybackDetails) {
-            PlaybackDetailsView(track: track, snapshot: playbackDetails)
+            PlaybackDetailsView(track: track, snapshot: playbackDetails, localFileURL: player.localPlaybackFileURL(for: track.id))
         }
         .confirmationDialog(
             L10n.text("stop_playback_in"),
@@ -1743,6 +1754,11 @@ struct PlayerActionsSheet: View {
                     Haptics.success()
                 }
             }
+            if player.sleepTimerEndDate != nil {
+                Button(L10n.format("sleep.add_minutes", L10n.minutes(10))) {
+                    if player.extendSleepTimer(byMinutes: 10) { Haptics.success() }
+                }
+            }
             if player.sleepTimerMode != nil {
                 Button(
                     L10n.text("cancel_timer"),
@@ -1754,6 +1770,14 @@ struct PlayerActionsSheet: View {
             }
             Button(L10n.text("action.cancel"), role: .cancel) {}
         }
+    }
+
+    private func seekLocalLongForm(by delta: TimeInterval) {
+        guard player.currentTrack?.id == track.id,
+              let target = LocalLongFormSeekPolicy.target(elapsed: player.progress.elapsedTime,
+                                                         duration: player.duration, delta: delta) else { return }
+        player.seek(to: target)
+        Haptics.selection()
     }
 
     private var audioControls: some View {

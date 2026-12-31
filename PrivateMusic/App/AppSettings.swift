@@ -420,6 +420,16 @@ final class AppSettings {
             defaults.set(preferHighQuality, forKey: Keys.preferHighQuality)
         }
     }
+    var playbackSpeed: Double {
+        didSet {
+            let normalized = PlaybackSpeedPolicy.normalize(playbackSpeed)
+            if normalized != playbackSpeed { playbackSpeed = normalized }
+            defaults.set(normalized, forKey: Keys.playbackSpeed)
+        }
+    }
+    var preservesPlaybackPitch: Bool {
+        didSet { defaults.set(preservesPlaybackPitch, forKey: Keys.preservesPlaybackPitch) }
+    }
     var crossfadeDuration: Double {
         didSet {
             let normalized = PlaybackTransitionPolicy.normalizedDuration(crossfadeDuration)
@@ -484,6 +494,11 @@ final class AppSettings {
                 spatialAudioEnabled,
                 forKey: Keys.spatialAudioEnabled
             )
+            // Spatial widening and crossfeed have opposite goals. The last
+            // effect explicitly enabled wins, including from the player sheet.
+            if spatialAudioEnabled && headphoneCrossfeedEnabled {
+                headphoneCrossfeedEnabled = false
+            }
         }
     }
     var spatialAudioIntensity: Double {
@@ -495,6 +510,23 @@ final class AppSettings {
                 spatialAudioIntensity = normalized
             }
             defaults.set(normalized, forKey: Keys.spatialAudioIntensity)
+        }
+    }
+    var headphoneCrossfeedEnabled: Bool {
+        didSet {
+            defaults.set(headphoneCrossfeedEnabled, forKey: Keys.headphoneCrossfeedEnabled)
+            if headphoneCrossfeedEnabled && spatialAudioEnabled {
+                spatialAudioEnabled = false
+            }
+        }
+    }
+    var headphoneCrossfeedIntensity: Double {
+        didSet {
+            let normalized = AudioSettingsValuePolicy.bounded(
+                headphoneCrossfeedIntensity, in: 0...1, fallback: HeadphoneCrossfeedDSP.defaultIntensity
+            )
+            if headphoneCrossfeedIntensity != normalized { headphoneCrossfeedIntensity = normalized }
+            defaults.set(normalized, forKey: Keys.headphoneCrossfeedIntensity)
         }
     }
     var resumeOnBluetoothConnection: Bool {
@@ -623,6 +655,10 @@ final class AppSettings {
         preferHighQuality = defaults.object(
             forKey: Keys.preferHighQuality
         ) as? Bool ?? true
+        playbackSpeed = PlaybackSpeedPolicy.normalize(
+            defaults.object(forKey: Keys.playbackSpeed) as? Double ?? PlaybackSpeedPolicy.normal
+        )
+        preservesPlaybackPitch = defaults.object(forKey: Keys.preservesPlaybackPitch) as? Bool ?? true
         crossfadeDuration = PlaybackTransitionPolicy.normalizedDuration(
             (defaults.object(forKey: "audio.crossfadeDuration") as? Double) ?? 0.55)
         vkBroadcastEnabled = defaults.bool(forKey: "vk.broadcastEnabled")
@@ -647,14 +683,27 @@ final class AppSettings {
         dynamicRangeCompression = defaults.object(
             forKey: Keys.dynamicRangeCompression
         ) as? Bool ?? false
-        spatialAudioEnabled = defaults.object(
+        let savedSpatialAudioEnabled = defaults.object(
             forKey: Keys.spatialAudioEnabled
         ) as? Bool ?? false
+        spatialAudioEnabled = savedSpatialAudioEnabled
         spatialAudioIntensity = AudioSettingsValuePolicy.bounded(
             defaults.object(forKey: Keys.spatialAudioIntensity) as? Double
                 ?? SpatialAudioDSP.defaultIntensity,
             in: 0...1, fallback: SpatialAudioDSP.defaultIntensity
         )
+        // Spatial wins any conflicting persisted settings (including older
+        // versions that did not have crossfeed).
+        let savedCrossfeedEnabled = defaults.object(forKey: Keys.headphoneCrossfeedEnabled) as? Bool ?? false
+        headphoneCrossfeedEnabled = !savedSpatialAudioEnabled && savedCrossfeedEnabled
+        headphoneCrossfeedIntensity = AudioSettingsValuePolicy.bounded(
+            defaults.object(forKey: Keys.headphoneCrossfeedIntensity) as? Double
+                ?? HeadphoneCrossfeedDSP.defaultIntensity,
+            in: 0...1, fallback: HeadphoneCrossfeedDSP.defaultIntensity
+        )
+        if savedSpatialAudioEnabled && savedCrossfeedEnabled {
+            defaults.set(false, forKey: Keys.headphoneCrossfeedEnabled)
+        }
         resumeOnBluetoothConnection = defaults.object(
             forKey: Keys.resumeOnBluetoothConnection
         ) as? Bool ?? true
@@ -706,7 +755,9 @@ final class AppSettings {
             loudnessNormalization: loudnessNormalization,
             dynamicRangeCompression: dynamicRangeCompression,
             spatialAudioEnabled: spatialAudioEnabled,
-            spatialAudioIntensity: spatialAudioIntensity
+            spatialAudioIntensity: spatialAudioIntensity,
+            crossfeedEnabled: headphoneCrossfeedEnabled,
+            crossfeedIntensity: headphoneCrossfeedIntensity
         )
     }
 
@@ -721,6 +772,8 @@ final class AppSettings {
         dynamicRangeCompression = preset.dynamicRangeCompression
         equalizerEnabled = preset.equalizerEnabled
         spatialAudioEnabled = preset.spatialAudioEnabled
+        headphoneCrossfeedIntensity = preset.crossfeedIntensity
+        headphoneCrossfeedEnabled = preset.crossfeedEnabled
     }
 
     func resetAppearance() {
@@ -789,6 +842,8 @@ final class AppSettings {
         static let hapticsEnabled = "feedback.haptics.enabled"
         static let preferHighQuality = "audio.playback.preferHighQuality"
         static let crossfadeEnabled = "audio.playback.crossfadeEnabled"
+        static let playbackSpeed = "audio.playback.speed"
+        static let preservesPlaybackPitch = "audio.playback.preservesPitch"
         static let mixMoodPreference = "mix.filters.mood"
         static let mixLanguagePreference = "mix.filters.language"
         static let mixFamiliarityPreference = "mix.filters.familiarity"
@@ -798,6 +853,8 @@ final class AppSettings {
             "audio.equalizer.dynamicRangeCompression"
         static let spatialAudioEnabled = "audio.spatial.enabled"
         static let spatialAudioIntensity = "audio.spatial.intensity"
+        static let headphoneCrossfeedEnabled = "audio.headphoneCrossfeed.enabled"
+        static let headphoneCrossfeedIntensity = "audio.headphoneCrossfeed.intensity"
     }
 
     private enum LegacyKeys {
