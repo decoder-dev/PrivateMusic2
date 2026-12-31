@@ -6,6 +6,7 @@ struct QueueView: View {
     @Environment(ListeningHistoryStore.self) private var history
     @Environment(\.dismiss) private var dismiss
     @State private var editMode: EditMode = .inactive
+    @State private var showsEarlierTracks = false
     @State private var confirmsClear = false
     @State private var pendingUndo: QueueRemovalUndo?
     @State private var undoDismissTask: Task<Void, Never>?
@@ -21,6 +22,12 @@ struct QueueView: View {
         QueuePresentationPolicy.upcomingOffsets(
             queueCount: player.queue.count,
             currentIndex: player.currentIndex
+        )
+    }
+
+    private var earlierOffsets: [Int] {
+        QueuePresentationPolicy.earlierOffsets(
+            queueCount: player.queue.count, currentIndex: player.currentIndex
         )
     }
 
@@ -89,6 +96,8 @@ struct QueueView: View {
     private var queueList: some View {
         let expectedTrackID = player.currentTrack?.id
         return List {
+            queueOverview
+
             if showsCatalogMixRadio {
                 Section {
                     Picker(
@@ -160,6 +169,26 @@ struct QueueView: View {
                         .listRowBackground(Color.clear)
                 }
             }
+
+            if !earlierOffsets.isEmpty {
+                Section {
+                    DisclosureGroup(isExpanded: $showsEarlierTracks) {
+                        ForEach(
+                            earlierOffsets.map { (offset: $0, element: player.queue[$0]) },
+                            id: \.element.id
+                        ) { index, track in
+                            queueRowButton(track: track, index: index, isCurrent: false)
+                                .moveDisabled(true)
+                        }
+                    } label: {
+                        Label(
+                            L10n.format("queue.earlier_count", L10n.trackCount(earlierOffsets.count)),
+                            systemImage: "clock"
+                        )
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -167,13 +196,45 @@ struct QueueView: View {
         .environment(\.editMode, $editMode)
     }
 
-    private func queueRow(
+    private var queueOverview: some View {
+        let overview = QueuePresentationPolicy.overview(
+            durations: player.queue.map(\.duration), currentIndex: player.currentIndex
+        )
+        return Section {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(player.queueContextTitle)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                LabeledContent(L10n.text("queue.loaded_count"), value: L10n.trackCount(overview.loadedCount))
+                if let position = overview.currentPosition {
+                    LabeledContent(
+                        L10n.text("playback_position"),
+                        value: L10n.format("track_d0_of_d1", position, overview.loadedCount)
+                    )
+                }
+                LabeledContent(L10n.text("player.up_next"), value: L10n.trackCount(overview.upcomingCount))
+                if overview.upcomingCount > 0 {
+                    LabeledContent(
+                        L10n.text("queue.upcoming_duration"),
+                        value: overview.upcomingDuration?.formattedDuration
+                            ?? L10n.text("queue.duration_unknown")
+                    )
+                }
+            }
+            .font(.subheadline)
+            .padding(.vertical, 8)
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    private func queueRowButton(
         track: Track,
         index: Int,
         isCurrent: Bool
     ) -> some View {
         Button {
-            guard !editMode.isEditing else { return }
+            guard !editMode.isEditing, player.queue.indices.contains(index),
+                  player.queue[index].id == track.id else { return }
             player.jump(to: index)
             dismiss()
         } label: {
@@ -181,36 +242,34 @@ struct QueueView: View {
                 artworkURL: track.artworkURL,
                 title: usableMetadata(track.title),
                 artist: usableMetadata(track.artist),
-                titleColor: isCurrent
-                    ? settings.accent
-                    : .primary,
+                titleColor: isCurrent ? settings.accent : .primary,
                 showsLikedBadge: true,
                 likedTrack: track,
                 durationText: nil,
                 showsPlaybackIndicator: isCurrent,
                 isPlaying: player.isPlaying,
-                playbackIndicatorColor: isCurrent
-                    ? settings.accent
-                    : .primary
+                playbackIndicatorColor: isCurrent ? settings.accent : .primary
             )
         }
         .buttonStyle(.plain)
         .listRowInsets(QueueRowMetrics.listRowInsets)
         .listRowSeparator(.hidden)
-        .listRowBackground(
-            isCurrent
-                ? settings.accent.opacity(0.08)
-                : Color.clear
-        )
+        .listRowBackground(isCurrent ? settings.accent.opacity(0.08) : Color.clear)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel(for: track))
+        .accessibilityHint(L10n.text(isCurrent ? "current_track" : "play_from_queue"))
+    }
+
+    private func queueRow(
+        track: Track,
+        index: Int,
+        isCurrent: Bool
+    ) -> some View {
+        queueRowButton(track: track, index: index, isCurrent: isCurrent)
         .modifier(
             CurrentQueueItemAccessibilityValueModifier(
                 isCurrent: isCurrent
             )
-        )
-        .accessibilityHint(
-            L10n.text(isCurrent ? "current_track" : "play_from_queue")
         )
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .accessibilityAction(

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum SearchScope: String, CaseIterable {
     case tracks = "library.tracks"
@@ -60,6 +61,8 @@ struct SearchScopePresentation {
 final class SearchViewModel {
     typealias SearchOperation =
         (String, Int, Int) async throws -> MusicPage<Track>
+    typealias ArtistSearchOperation =
+        (String, Int, Int) async throws -> [VKArtist]
     typealias AlbumSearchOperation =
         (String, Int, Int) async throws -> MusicPage<Album>
     typealias PlaylistSearchOperation =
@@ -68,12 +71,31 @@ final class SearchViewModel {
 
     static let minimumQueryLength = 2
 
-    var query = ""
+    var query = "" {
+        didSet {
+            if oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != normalizedQuery {
+                invalidateSearchesForChangedQuery()
+            }
+        }
+    }
     private(set) var tracks: [Track] = []
+    private(set) var artists: [VKArtist] = []
     private(set) var albums: [Album] = []
     private(set) var playlists: [Playlist] = []
     private(set) var isLoading = false
     private(set) var isLoadingMore = false
+    private(set) var isLoadingArtists = false
+    private(set) var isLoadingMoreArtists = false
+    private(set) var artistErrorMessage: String? {
+        didSet {
+            if artistErrorMessage == nil {
+                artistOffersVPNHelp = false
+                artistPaginationFailed = false
+            }
+        }
+    }
+    private var artistOffersVPNHelp = false
+    private var artistPaginationFailed = false
     private(set) var isLoadingAlbums = false
     private(set) var isLoadingMoreAlbums = false
     private(set) var isLoadingPlaylists = false
@@ -110,6 +132,11 @@ final class SearchViewModel {
     var actionErrorMessage: String?
 
     private var searchTask: Task<Void, Never>?
+    private var artistSearchTask: Task<Void, Never>?
+    private var artistPaginationTask: Task<Void, Never>?
+    private var artistSearchRevision = 0
+    private var artistNextOffset: Int?
+    private var activeArtistQuery = ""
     private var albumSearchTask: Task<Void, Never>?
     private var playlistSearchTask: Task<Void, Never>?
     private var searchRevision = 0
@@ -148,20 +175,22 @@ final class SearchViewModel {
         if normalizedQuery.count < Self.minimumQueryLength {
             return .needsMoreCharacters
         }
-        if (isLoading || isLoadingAlbums || isLoadingPlaylists),
+        if (isLoading || isLoadingArtists || isLoadingAlbums || isLoadingPlaylists),
            tracks.isEmpty,
+           artists.isEmpty,
            albums.isEmpty,
            playlists.isEmpty {
             return .loading
         }
-        if !tracks.isEmpty || !albums.isEmpty || !playlists.isEmpty {
+        if !tracks.isEmpty || !artists.isEmpty || !albums.isEmpty || !playlists.isEmpty {
             return .results
         }
-        if let message = errorMessage ?? albumErrorMessage
+        if let message = errorMessage ?? artistErrorMessage ?? albumErrorMessage
             ?? playlistErrorMessage {
             return .failure(message)
         }
         if activeQuery == normalizedQuery
+            || activeArtistQuery == normalizedQuery
             || activeAlbumQuery == normalizedQuery
             || activePlaylistQuery == normalizedQuery {
             return .empty
@@ -184,14 +213,22 @@ final class SearchViewModel {
         let vpn: Bool
         let paginationFailed: Bool
         switch scope {
-        case .tracks, .artists:
+        case .tracks:
             resolvedQuery = activeQuery
-            hasMatches = scope == .tracks ? !tracks.isEmpty : !artists.isEmpty
+            hasMatches = !tracks.isEmpty
             loading = isLoading || isLoadingMore
             offset = nextOffset
             error = errorMessage ?? paginationErrorMessage
             vpn = errorMessage != nil ? trackOffersVPNHelp : paginationOffersVPNHelp
             paginationFailed = errorMessage == nil && paginationErrorMessage != nil
+        case .artists:
+            resolvedQuery = activeArtistQuery
+            hasMatches = !artists.isEmpty
+            loading = isLoadingArtists || isLoadingMoreArtists
+            offset = artistNextOffset
+            error = artistErrorMessage
+            vpn = artistOffersVPNHelp
+            paginationFailed = artistPaginationFailed
         case .albums:
             resolvedQuery = activeAlbumQuery
             hasMatches = !albums.isEmpty
@@ -237,27 +274,10 @@ final class SearchViewModel {
 
     var failureOffersVPNHelp: Bool {
         if errorMessage != nil { return trackOffersVPNHelp }
+        if artistErrorMessage != nil { return artistOffersVPNHelp }
         if albumErrorMessage != nil { return albumOffersVPNHelp }
         if playlistErrorMessage != nil { return playlistOffersVPNHelp }
         return false
-    }
-
-    var artists: [String] {
-        var seen = Set<String>()
-        return tracks.compactMap { track in
-            let name = track.artist.trimmingCharacters(
-                in: .whitespacesAndNewlines
-            )
-            let key = name.folding(
-                options: [.caseInsensitive, .diacriticInsensitive],
-                locale: .current
-            )
-            .lowercased()
-            guard !name.isEmpty, seen.insert(key).inserted else {
-                return nil
-            }
-            return name
-        }
     }
 
     func schedule(
@@ -275,6 +295,14 @@ final class SearchViewModel {
         beginSearch(delay: .zero, operation: operation)
     }
 
+    func scheduleArtists(operation: @escaping ArtistSearchOperation) {
+        beginArtistSearch(delay: debounceDuration, operation: operation)
+    }
+
+    func submitArtists(operation: @escaping ArtistSearchOperation) {
+        beginArtistSearch(delay: .zero, operation: operation)
+    }
+
     func scheduleAlbums(operation: @escaping AlbumSearchOperation) {
         beginAlbumSearch(delay: debounceDuration, operation: operation)
     }
@@ -288,6 +316,14 @@ final class SearchViewModel {
     }
 
     /// Flipping scopes must not throw away pages the user already loaded.
+    var needsTrackSearch: Bool {
+        !isLoading && !isLoadingMore && normalizedQuery != activeQuery
+    }
+
+    var needsArtistSearch: Bool {
+        !isLoadingArtists && !isLoadingMoreArtists && normalizedQuery != activeArtistQuery
+    }
+
     var needsAlbumSearch: Bool {
         !isLoadingAlbums && !isLoadingMoreAlbums && normalizedQuery != activeAlbumQuery
     }
@@ -298,6 +334,113 @@ final class SearchViewModel {
 
     func submitPlaylists(operation: @escaping PlaylistSearchOperation) {
         beginPlaylistSearch(delay: .zero, operation: operation)
+    }
+
+    /// The artist API returns only a list, without a total or cursor. A
+    /// short page may still have more results; an empty/repeated page ends
+    /// the search. An extra request at the end is preferable to missing rows.
+    static let artistPageSize = 50
+
+    private func beginArtistSearch(
+        delay: Duration,
+        operation: @escaping ArtistSearchOperation
+    ) {
+        artistSearchTask?.cancel()
+        artistPaginationTask?.cancel()
+        artistSearchRevision += 1
+        let revision = artistSearchRevision
+        let requestedQuery = normalizedQuery
+        artistErrorMessage = nil
+        isLoadingMoreArtists = false
+        guard requestedQuery.count >= Self.minimumQueryLength else {
+            artists = []
+            artistNextOffset = nil
+            activeArtistQuery = ""
+            isLoadingArtists = false
+            return
+        }
+        if requestedQuery != activeArtistQuery {
+            artists = []
+            artistNextOffset = nil
+        }
+        isLoadingArtists = true
+        artistSearchTask = Task {
+            defer {
+                if revision == artistSearchRevision {
+                    isLoadingArtists = false
+                }
+            }
+            do {
+                try await Task.sleep(for: delay)
+                let page = try await operation(requestedQuery, 0, Self.artistPageSize)
+                guard revision == artistSearchRevision, requestedQuery == normalizedQuery,
+                      !Task.isCancelled else { return }
+                artists = Self.uniqueArtists(page)
+                artistNextOffset = Self.nextArtistOffset(after: 0, received: page.count, added: artists.count)
+                activeArtistQuery = requestedQuery
+                if !artists.isEmpty {
+                    record(requestedQuery)
+                }
+            } catch {
+                guard revision == artistSearchRevision, requestedQuery == normalizedQuery,
+                      !Task.isCancelled, !Self.isCancellation(error) else { return }
+                activeArtistQuery = requestedQuery
+                artistErrorMessage = error.localizedDescription
+                artistOffersVPNHelp = VPNHelpPolicy.shouldOfferHelp(for: error)
+            }
+        }
+    }
+
+    func loadMoreArtists(operation: @escaping ArtistSearchOperation) async {
+        let requestedQuery = normalizedQuery
+        guard requestedQuery == activeArtistQuery,
+              !isLoadingArtists, !isLoadingMoreArtists,
+              let offset = artistNextOffset else { return }
+        isLoadingMoreArtists = true
+        let revision = artistSearchRevision
+        artistErrorMessage = nil
+        let task = Task {
+            defer {
+                if revision == artistSearchRevision {
+                    isLoadingMoreArtists = false
+                }
+            }
+            do {
+                let page = try await operation(requestedQuery, offset, Self.artistPageSize)
+                guard revision == artistSearchRevision, requestedQuery == normalizedQuery,
+                      !Task.isCancelled else { return }
+                let newArtists = Self.uniqueArtists(page, excluding: Set(artists.map(\.id)))
+                artists.append(contentsOf: newArtists)
+                artistNextOffset = Self.nextArtistOffset(after: offset, received: page.count, added: newArtists.count)
+            } catch {
+                guard revision == artistSearchRevision, requestedQuery == normalizedQuery,
+                      !Task.isCancelled, !Self.isCancellation(error) else { return }
+                artistErrorMessage = error.localizedDescription
+                artistPaginationFailed = true
+                artistOffersVPNHelp = VPNHelpPolicy.shouldOfferHelp(for: error)
+            }
+        }
+        artistPaginationTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func nextArtistOffset(after offset: Int, received: Int, added: Int) -> Int? {
+        guard received > 0, added > 0 else { return nil }
+        let (next, overflow) = offset.addingReportingOverflow(min(received, artistPageSize))
+        return overflow ? nil : next
+    }
+
+    private static func uniqueArtists(_ items: [VKArtist], excluding excludedIDs: Set<String> = []) -> [VKArtist] {
+        var known = excludedIDs
+        return items.filter { artist in
+            !artist.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !artist.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && known.insert(artist.id).inserted
+        }
     }
 
     private func beginAlbumSearch(
@@ -336,6 +479,9 @@ final class SearchViewModel {
                 albums = Self.uniqueAlbums(page.items)
                 albumNextOffset = page.nextOffset
                 activeAlbumQuery = requestedQuery
+                if !albums.isEmpty {
+                    record(requestedQuery)
+                }
                 albumErrorMessage = nil
             } catch {
                 guard revision == albumSearchRevision, !Self.isCancellation(error),
@@ -368,6 +514,7 @@ final class SearchViewModel {
                   !Task.isCancelled else {
                 return
             }
+            let wasEmpty = albums.isEmpty
             albums.append(
                 contentsOf: Self.uniqueAlbums(
                     page.items,
@@ -375,6 +522,9 @@ final class SearchViewModel {
                 )
             )
             albumNextOffset = page.nextOffset.flatMap { $0 > offset ? $0 : nil }
+            if wasEmpty && !albums.isEmpty {
+                record(requestedQuery)
+            }
             albumErrorMessage = nil
         } catch {
             guard revision == albumSearchRevision,
@@ -473,6 +623,49 @@ final class SearchViewModel {
         }
     }
 
+    /// A changed field invalidates every old query immediately, even when
+    /// the selected scope is not Tracks. Scope changes for the same query
+    /// intentionally keep the other categories' pages and their errors.
+    private func invalidateSearchesForChangedQuery() {
+        searchTask?.cancel()
+        searchRevision += 1
+        activeQuery = ""
+        nextOffset = nil
+        tracks = []
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+        paginationErrorMessage = nil
+
+        artistSearchTask?.cancel()
+        artistPaginationTask?.cancel()
+        artistSearchRevision += 1
+        activeArtistQuery = ""
+        artistNextOffset = nil
+        artists = []
+        isLoadingArtists = false
+        isLoadingMoreArtists = false
+        artistErrorMessage = nil
+
+        albumSearchTask?.cancel()
+        albumSearchRevision += 1
+        activeAlbumQuery = ""
+        albumNextOffset = nil
+        albums = []
+        isLoadingAlbums = false
+        isLoadingMoreAlbums = false
+        albumErrorMessage = nil
+
+        playlistSearchTask?.cancel()
+        playlistSearchRevision += 1
+        activePlaylistQuery = ""
+        playlistNextOffset = nil
+        playlists = []
+        isLoadingPlaylists = false
+        isLoadingMorePlaylists = false
+        playlistErrorMessage = nil
+    }
+
     private func beginSearch(
         delay: Duration,
         operation: @escaping SearchOperation
@@ -489,49 +682,12 @@ final class SearchViewModel {
             tracks = []
             nextOffset = nil
             activeQuery = ""
-            albumSearchTask?.cancel()
-            playlistSearchTask?.cancel()
-            albumSearchRevision += 1
-            playlistSearchRevision += 1
-            isLoadingMoreAlbums = false
-            isLoadingMorePlaylists = false
-            albums = []
-            albumNextOffset = nil
-            activeAlbumQuery = ""
-            albumErrorMessage = nil
-            playlists = []
-            playlistNextOffset = nil
-            activePlaylistQuery = ""
-            playlistErrorMessage = nil
             isLoading = false
-            isLoadingAlbums = false
-            isLoadingPlaylists = false
             return
         }
-
         if requestedQuery != activeQuery {
             tracks = []
             nextOffset = nil
-        }
-        if requestedQuery != activeAlbumQuery {
-            albumSearchTask?.cancel()
-            albumSearchRevision += 1
-            isLoadingMoreAlbums = false
-            albums = []
-            albumNextOffset = nil
-            activeAlbumQuery = ""
-            albumErrorMessage = nil
-            isLoadingAlbums = false
-        }
-        if requestedQuery != activePlaylistQuery {
-            playlistSearchTask?.cancel()
-            playlistSearchRevision += 1
-            isLoadingMorePlaylists = false
-            playlists = []
-            playlistNextOffset = nil
-            activePlaylistQuery = ""
-            playlistErrorMessage = nil
-            isLoadingPlaylists = false
         }
         isLoading = true
         searchTask = Task {

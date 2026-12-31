@@ -10,24 +10,26 @@ struct AlbumDetailView: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(AudioPlayer.self) private var player
     let album: Album
-    @State private var model = AlbumDetailViewModel()
+    @State private var model = CollectionDetailTrackModel()
     @State private var resolvedAlbum: Album?
     @State private var isUpdatingFollow = false
     @State private var actionErrorMessage: String?
     @State private var showsNavTitle = false
+    @State private var trackSearchQuery = ""
+    @State private var searchRetry = 0
 
     /// A caller that already loaded the complete album can avoid an empty loading frame.
     init(album: Album, loadedTracks: [Track]? = nil) {
         self.album = album
-        _model = State(initialValue: AlbumDetailViewModel(loadedTracks: loadedTracks))
+        _model = State(initialValue: CollectionDetailTrackModel(loadedTracks: loadedTracks))
     }
 
     var body: some View {
         Group {
-            if model.tracks.isEmpty && (!model.hasLoaded || model.isLoading) {
+            if model.tracks.isEmpty && (!model.hasLoaded || model.isLoading) && !model.hasMorePages {
                 ProgressView(L10n.text("loading_album"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.hasLoaded && model.tracks.isEmpty {
+            } else if model.hasLoaded && model.tracks.isEmpty && !model.hasMorePages {
                 VStack(spacing: 12) {
                     EmptyStateView(
                         title: model.errorMessage == nil
@@ -52,6 +54,11 @@ struct AlbumDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemeBackground())
+        .searchable(
+            text: $trackSearchQuery,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: L10n.text("collection.search.album")
+        )
         .clearsMiniPlayer(includingWhenDockReservesSpace: true)
         .collapsingInlineNavigationTitle(
             displayedTitle,
@@ -72,69 +79,94 @@ struct AlbumDetailView: View {
         }
     }
 
+    private var isSearching: Bool {
+        !CollectionDetailSearchPolicy.normalized(trackSearchQuery).isEmpty
+    }
+
+    private var visibleTracks: [Track] {
+        CollectionDetailSearchPolicy.matching(model.tracks, query: trackSearchQuery)
+    }
+
+    private var searchRequest: CollectionDetailSearchRequest {
+        CollectionDetailSearchRequest(
+            query: CollectionDetailSearchPolicy.normalized(trackSearchQuery),
+            revision: model.revision,
+            retry: searchRetry
+        )
+    }
+
+    /// A filtered queue is still from this collection, but is not the whole
+    /// playlist/album; clearing the query lets the header start the full list.
+    private var searchQueueSource: QueueSource {
+        guard isSearching else { return currentSource }
+        return .album(title: L10n.format("collection.search.queue", displayedTitle))
+    }
+
+    private func retrySearchOrPage() {
+        if isSearching {
+            searchRetry += 1
+        } else {
+            Task { await loadMore() }
+        }
+    }
+
     private var albumList: some View {
-        List {
-            Section {
-                albumHeader
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-                    .listRowSeparator(.hidden)
+        let results = visibleTracks
+        let source = searchQueueSource
+        let allowsContinuation = CollectionDetailSearchPolicy.allowsContinuation(query: trackSearchQuery)
+        return List {
+            if !isSearching {
+                Section {
+                    albumHeader
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                                 bottom: 6, trailing: PremiumLayout.screenPadding))
+                        .listRowSeparator(.hidden)
+                }
             }
-            ForEach(model.tracks) { track in
+            ForEach(results) { track in
                 TrackRow(
                     track: track,
-                    queue: model.tracks,
-                    source: .album(title: displayedTitle)
+                    queue: results,
+                    source: source,
+                    allowsContinuation: allowsContinuation
                 )
                 .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
                                              bottom: 6, trailing: PremiumLayout.screenPadding))
                 .onAppear {
-                    if track.id == model.tracks.last?.id {
+                    if !isSearching, model.paginationErrorMessage == nil,
+                       track.id == model.tracks.last?.id {
                         Task { await loadMore() }
                     }
                 }
             }
-            if model.isLoadingMore {
-                HStack {
-                    Spacer()
-                    ProgressView(L10n.text("loading_more"))
-                    Spacer()
-                }
+            if model.isLoading || model.isLoadingMore || model.hasMorePages
+                || model.errorMessage != nil || model.paginationErrorMessage != nil
+                || (isSearching && results.isEmpty) {
+                CollectionDetailSearchFooter(
+                    model: model,
+                    isSearching: isSearching,
+                    resultsAreEmpty: results.isEmpty,
+                    searchingTitle: "collection.search.scanning.album",
+                    loadMore: retrySearchOrPage,
+                    retryPage: retrySearchOrPage,
+                    reload: { Task { await load(force: true) } }
+                )
                 .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-            } else if let error = model.paginationErrorMessage {
-                Button {
-                    Task { await loadMore() }
-                } label: {
-                    Label(error, systemImage: "arrow.clockwise")
-                        .font(.subheadline)
-                        .multilineTextAlignment(.leading)
-                }
-                .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-                .listRowSeparator(.hidden)
-            } else if let error = model.errorMessage,
-                      !model.tracks.isEmpty {
-                Button {
-                    Task { await load(force: true) }
-                } label: {
-                    Label(error, systemImage: "arrow.clockwise")
-                        .font(.subheadline)
-                        .multilineTextAlignment(.leading)
-                }
-                .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
+                .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                         bottom: 6, trailing: PremiumLayout.screenPadding))
                 .listRowSeparator(.hidden)
             }
         }
         .listStyle(.plain)
         .contentMargins(.top, 0, for: .scrollContent)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .task(id: searchRequest) {
+            guard isSearching, sessionStore.accessToken != nil else { return }
+            await model.loadAllForSearch(operation: trackPage)
+        }
     }
 
     private var albumHeader: some View {
@@ -395,6 +427,7 @@ struct AlbumDetailView: View {
                     album,
                     accessToken: token
                 )
+                try Task.checkCancellation()
                 resolvedAlbum = enriched
                 return try await environment.musicService.albumTracks(
                     enriched,
@@ -407,82 +440,16 @@ struct AlbumDetailView: View {
     }
 
     private func loadMore() async {
+        guard sessionStore.accessToken != nil else { return }
+        await model.loadMore(operation: trackPage)
+    }
+
+    private func trackPage(offset: Int) async throws -> MusicPage<Track> {
         let active = resolvedAlbum ?? album
-        await model.loadMore { offset in
-            try await environment.withAuthorizedToken { token in
-                try await environment.musicService.albumTracks(
-                    active,
-                    accessToken: token,
-                    offset: offset,
-                    count: 100
-                )
-            }
-        }
-    }
-}
-
-@MainActor
-@Observable
-private final class AlbumDetailViewModel {
-    private(set) var tracks: [Track] = []
-    private(set) var isLoading = false
-    private(set) var isLoadingMore = false
-    private(set) var hasLoaded = false
-    var errorMessage: String?
-    var paginationErrorMessage: String?
-    private var nextOffset: Int?
-
-    init(loadedTracks: [Track]? = nil) {
-        var seen = Set<String>()
-        tracks = (loadedTracks ?? []).filter { seen.insert($0.id).inserted }
-        hasLoaded = loadedTracks != nil
-    }
-
-    func load(
-        force: Bool,
-        operation: () async throws -> MusicPage<Track>
-    ) async {
-        guard !isLoading,
-              !isLoadingMore,
-              force || tracks.isEmpty else { return }
-        isLoading = true
-        paginationErrorMessage = nil
-        defer { isLoading = false }
-        do {
-            let page = try await operation()
-            tracks = page.items
-            nextOffset = page.nextOffset
-            errorMessage = nil
-            paginationErrorMessage = nil
-            hasLoaded = true
-        } catch is CancellationError {
-            return
-        } catch {
-            errorMessage = error.localizedDescription
-            hasLoaded = true
-        }
-    }
-
-    func loadMore(
-        operation: (Int) async throws -> MusicPage<Track>
-    ) async {
-        guard !isLoading, !isLoadingMore, let offset = nextOffset else {
-            return
-        }
-        isLoadingMore = true
-        defer { isLoadingMore = false }
-        do {
-            let page = try await operation(offset)
-            var known = Set(tracks.map(\.id))
-            tracks.append(contentsOf: page.items.filter {
-                known.insert($0.id).inserted
-            })
-            nextOffset = page.nextOffset.flatMap { $0 > offset ? $0 : nil }
-            paginationErrorMessage = nil
-        } catch is CancellationError {
-            return
-        } catch {
-            paginationErrorMessage = error.localizedDescription
+        return try await environment.withAuthorizedToken { token in
+            try await environment.musicService.albumTracks(
+                active, accessToken: token, offset: offset, count: 100
+            )
         }
     }
 }

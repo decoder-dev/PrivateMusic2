@@ -697,6 +697,32 @@ final class AppSettings {
         equalizerPreset = .custom
     }
 
+    /// Only the settings owned by the sound effects UI are portable.
+    func makeAudioSettingsPreset() throws -> AudioSettingsPreset {
+        try AudioSettingsPreset(
+            equalizerEnabled: equalizerEnabled,
+            equalizerGains: equalizerGains,
+            equalizerPreamp: equalizerPreamp,
+            loudnessNormalization: loudnessNormalization,
+            dynamicRangeCompression: dynamicRangeCompression,
+            spatialAudioEnabled: spatialAudioEnabled,
+            spatialAudioIntensity: spatialAudioIntensity
+        )
+    }
+
+    /// Imported values are already validated. Keep the actual curve rather
+    /// than reselecting a stock preset, which would overwrite its bands.
+    func applyAudioSettingsPreset(_ preset: AudioSettingsPreset) {
+        equalizerGains = preset.equalizerGains
+        equalizerPreamp = preset.equalizerPreamp
+        equalizerPreset = .custom
+        spatialAudioIntensity = preset.spatialAudioIntensity
+        loudnessNormalization = preset.loudnessNormalization
+        dynamicRangeCompression = preset.dynamicRangeCompression
+        equalizerEnabled = preset.equalizerEnabled
+        spatialAudioEnabled = preset.spatialAudioEnabled
+    }
+
     func resetAppearance() {
         theme = .dark
         appearance = .dark

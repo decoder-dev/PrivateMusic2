@@ -11,6 +11,7 @@ struct ArtistView: View {
     @ScaledMetric(relativeTo: .subheadline) private var albumCaptionHeight: CGFloat = 60
     @State private var containerWidth: CGFloat = 390
     let artist: String
+    private let selectedArtist: VKArtist?
     let isPresentedModally: Bool
     private let isDesignPreview: Bool
     @State private var tracks: [Track] = []
@@ -36,13 +37,15 @@ struct ArtistView: View {
     @State private var loadMoreTracksTask: Task<Void, Never>?
 
     init(artist: String, isPresentedModally: Bool = false,
-         loadedTracks: [Track]? = nil, loadedAlbums: [Album] = [], loadedArtist: VKArtist? = nil) {
+         loadedTracks: [Track]? = nil, loadedAlbums: [Album] = [], loadedArtist: VKArtist? = nil,
+         selectedArtist: VKArtist? = nil) {
         self.artist = artist
+        self.selectedArtist = selectedArtist
         self.isPresentedModally = isPresentedModally
         isDesignPreview = loadedTracks != nil
         _tracks = State(initialValue: loadedTracks ?? [])
         _albums = State(initialValue: loadedAlbums)
-        _resolvedArtist = State(initialValue: loadedArtist)
+        _resolvedArtist = State(initialValue: selectedArtist ?? loadedArtist)
         _isLoading = State(initialValue: loadedTracks == nil)
     }
 
@@ -93,9 +96,11 @@ struct ArtistView: View {
             albumPlaybackTask?.cancel()
             retryTask?.cancel()
         }
-        .task(id: artist) {
+        .task(id: selectedArtist.map { "vk:\($0.id)" } ?? "name:\(artist)") {
             guard !isDesignPreview else { return }
-            resolvedArtist = nil
+            // Direct search results already identify the artist precisely.
+            // Do not resolve the name again (two artists can share a name).
+            resolvedArtist = selectedArtist
             // Tracks first so album cards can inherit count/artwork from the
             // same screen instead of painting sparse «0 треков» stubs.
             await load(resetContent: true)
@@ -760,6 +765,9 @@ struct ArtistView: View {
         } catch let error as APIError where error == .timedOut {
             throw error
         } catch {
+            // A selected catalog identity is authoritative. Falling back to
+            // a name search would silently switch to another artist.
+            if selectedArtist != nil { throw error }
             return try await fetchSearchPage(for: fallbackQuery)
         }
     }

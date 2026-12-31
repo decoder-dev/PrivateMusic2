@@ -409,6 +409,34 @@ final class AudioPlayer {
         )
     }
 
+    /// Read only the current, ready item when the user asks for playback
+    /// details. Never expose media URLs, access-log identifiers or credentials.
+    func playbackDetailsSnapshot(for trackID: String) -> PlaybackDetailsSnapshot? {
+        guard let track = currentTrack, track.id == trackID, let currentIndex else { return nil }
+        let item = player.currentItem
+        let canReadMedia = PlaybackDetailsPolicy.canReadMedia(
+            requestedTrackID: trackID, currentTrackID: track.id,
+            loadedTrackID: loadedTrackID, itemIsReady: item?.status == .readyToPlay
+        )
+        var source: PlaybackDetailsSource?
+        var measuredDuration: TimeInterval?
+        var bitrate: Int?
+        if canReadMedia, let item {
+            source = track.isLocal ? .localFile : (loadedOfflineTrackID == trackID ? .downloaded : .onlineStream)
+            measuredDuration = PlaybackDetailsPolicy.duration(item.duration.seconds)
+            if source == .onlineStream, let lastEvent = item.accessLog()?.events.last {
+                // AVFoundation's averageAudioBitrate is the audio media rate;
+                // observedBitrate is network throughput and would be misleading.
+                bitrate = PlaybackDetailsPolicy.audioBitrateKbps(lastEvent.averageAudioBitrate)
+            }
+        }
+        return PlaybackDetailsSnapshot(
+            source: source, measuredDuration: measuredDuration,
+            reportedAudioBitrateKbps: bitrate, queuePosition: currentIndex + 1,
+            loadedQueueCount: queue.count
+        )
+    }
+
     func presentPlayer() {
         guard !isPlayerPresented else { return }
         isPlayerPresented = true

@@ -258,20 +258,23 @@ final class SearchViewModelTests: XCTestCase {
         let model = context.model
         model.query = "music"
         model.submit { _, _, _ in throw APIError.timedOut }
+        model.submitArtists { _, _, _ in [VKArtist(id: "artist-1", name: "Mock Artist")] }
         model.submitAlbums { _, _, _ in
             MusicPage(items: [Album(id: 1, ownerID: 10, title: "Test", count: 1)],
                       totalCount: 1, nextOffset: nil)
         }
         model.submitPlaylists { _, _, _ in Self.playlistPage(items: []) }
-        await waitUntil { !model.isLoading && !model.isLoadingAlbums && !model.isLoadingPlaylists }
+        await waitUntil {
+            !model.isLoading && !model.isLoadingArtists && !model.isLoadingAlbums && !model.isLoadingPlaylists
+        }
 
         guard case .failure = model.presentation(for: .tracks).state else {
             return XCTFail("Track failure should still be visible with an album result")
         }
         XCTAssertTrue(model.presentation(for: .tracks).offersVPNHelp)
-        guard case .failure = model.presentation(for: .artists).state else {
-            return XCTFail("Artists derive from tracks; surface the same failed request")
-        }
+        XCTAssertEqual(model.presentation(for: .artists).state, .results)
+        XCTAssertNil(model.presentation(for: .artists).errorMessage)
+        XCTAssertFalse(model.presentation(for: .artists).offersVPNHelp)
         XCTAssertEqual(model.presentation(for: .albums).state, .results)
         XCTAssertNil(model.presentation(for: .albums).errorMessage)
         XCTAssertFalse(model.presentation(for: .albums).offersVPNHelp)
@@ -340,6 +343,198 @@ final class SearchViewModelTests: XCTestCase {
         await waitUntil { !model.isLoadingPlaylists }
         XCTAssertFalse(model.presentation(for: .playlists).isLoading)
         XCTAssertNil(model.presentation(for: .playlists).errorMessage)
+    }
+
+    func testAlbumOnlySearchRecordsSuccessfulQueryButNotEmptyResult() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "album only"
+        model.submitAlbums { _, _, _ in
+            MusicPage(items: [Album(id: 1, ownerID: 10, title: "Mock", count: 1)],
+                      totalCount: 1, nextOffset: nil)
+        }
+        await waitUntil { !model.isLoadingAlbums }
+        XCTAssertEqual(model.presentation(for: .albums).state, .results)
+        XCTAssertEqual(model.presentation(for: .tracks).state, .idle)
+        XCTAssertEqual(model.recentQueries.first, "album only")
+        model.query = "not found"
+        model.submitAlbums { _, _, _ in MusicPage(items: [], totalCount: 0, nextOffset: nil) }
+        await waitUntil { !model.isLoadingAlbums }
+        XCTAssertEqual(model.presentation(for: .albums).state, .empty)
+        XCTAssertEqual(model.recentQueries, ["album only"])
+        model.query = "next page"
+        model.submitAlbums { _, _, _ in MusicPage(items: [], totalCount: 1, nextOffset: 50) }
+        await waitUntil { !model.isLoadingAlbums }
+        XCTAssertEqual(model.recentQueries, ["album only"])
+        await model.loadMoreAlbums { _, offset, _ in
+            XCTAssertEqual(offset, 50)
+            return MusicPage(items: [Album(id: 2, ownerID: 10, title: "Mock", count: 1)],
+                             totalCount: 1, nextOffset: nil)
+        }
+        XCTAssertEqual(model.recentQueries.first, "next page")
+    }
+
+    func testArtistSearchUsesServerIdentityNotTrackNames() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "  Example  "
+        let first = VKArtist(id: "first", name: "Same Name")
+        let second = VKArtist(id: "second", name: "Same Name")
+        model.submit { _, _, _ in Self.page(items: [Self.track(id: 1)]) }
+        await waitUntil { !model.isLoading }
+        XCTAssertEqual(model.presentation(for: .artists).state, .idle)
+        model.submitArtists { query, offset, count in
+            XCTAssertEqual(query, "Example")
+            XCTAssertEqual(offset, 0)
+            XCTAssertEqual(count, SearchViewModel.artistPageSize)
+            return [first, first, second, VKArtist(id: "", name: "Invalid")]
+        }
+        await waitUntil { !model.isLoadingArtists }
+        XCTAssertEqual(model.artists, [first, second])
+        XCTAssertEqual(model.presentation(for: .artists).state, .results)
+        XCTAssertEqual(model.presentation(for: .tracks).state, .results)
+        XCTAssertFalse(model.needsArtistSearch)
+        // A short page does not prove exhaustion: the service returns no total.
+        XCTAssertTrue(model.presentation(for: .artists).canLoadMore)
+        await model.loadMoreArtists { _, offset, _ in
+            XCTAssertEqual(offset, 4)
+            return []
+        }
+        XCTAssertFalse(model.presentation(for: .artists).canLoadMore)
+        XCTAssertEqual(model.recentQueries.first, "Example")
+    }
+
+    func testArtistPaginationDeduplicatesByIDAndRetriesSameCursor() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "artist"
+        let pageSize = SearchViewModel.artistPageSize
+        let firstPage = (0..<pageSize).map { VKArtist(id: "artist-\($0)", name: "Mock \($0)") }
+        model.submitArtists { _, _, _ in firstPage }
+        await waitUntil { !model.isLoadingArtists }
+        XCTAssertTrue(model.presentation(for: .artists).canLoadMore)
+        XCTAssertEqual(model.artists.count, pageSize)
+
+        await model.loadMoreArtists { _, offset, _ in
+            XCTAssertEqual(offset, pageSize)
+            throw APIError.timedOut
+        }
+        let failed = model.presentation(for: .artists)
+        XCTAssertEqual(failed.state, .results)
+        XCTAssertNotNil(failed.errorMessage)
+        XCTAssertTrue(failed.offersVPNHelp)
+        XCTAssertTrue(failed.retryLoadsNextPage)
+        XCTAssertTrue(failed.canLoadMore)
+
+        let next = VKArtist(id: "another", name: "Mock 0")
+        await model.loadMoreArtists { _, offset, _ in
+            XCTAssertEqual(offset, pageSize)
+            return Array(firstPage.dropLast()) + [next]
+        }
+        XCTAssertEqual(model.artists.count, pageSize + 1)
+        XCTAssertEqual(model.artists.last, next)
+        XCTAssertNil(model.presentation(for: .artists).errorMessage)
+        XCTAssertFalse(model.presentation(for: .artists).offersVPNHelp)
+        XCTAssertTrue(model.presentation(for: .artists).canLoadMore)
+
+        await model.loadMoreArtists { _, offset, _ in
+            XCTAssertEqual(offset, pageSize * 2)
+            return firstPage
+        }
+        XCTAssertEqual(model.artists.count, pageSize + 1)
+        XCTAssertFalse(model.presentation(for: .artists).canLoadMore, "Repeated full page must terminate pagination")
+    }
+
+    func testArtistDebounceAndChangedQueryCancelPendingResult() async {
+        let context = makeModel(debounce: .seconds(60))
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        var debouncedCalled = false
+        model.query = "initial"
+        model.scheduleArtists { _, _, _ in
+            debouncedCalled = true
+            return []
+        }
+        model.query = "old"
+        var reply: CheckedContinuation<[VKArtist], Never>?
+        var wasCancelled = false
+        model.submitArtists { _, _, _ in
+            let result = await withCheckedContinuation { reply = $0 }
+            wasCancelled = Task.isCancelled
+            return result
+        }
+        await waitUntil { reply != nil }
+        XCTAssertNotNil(reply)
+        XCTAssertFalse(debouncedCalled)
+        model.query = "new"
+        model.submitArtists { _, _, _ in [VKArtist(id: "new", name: "New")] }
+        reply?.resume(returning: [VKArtist(id: "old", name: "Old")])
+        await waitUntil { wasCancelled && !model.isLoadingArtists }
+        XCTAssertTrue(wasCancelled)
+        XCTAssertEqual(model.artists.map(\.id), ["new"])
+        XCTAssertNil(model.artistErrorMessage)
+        model.query = ""
+        XCTAssertEqual(model.presentation(for: .artists).state, .idle)
+        XCTAssertTrue(model.artists.isEmpty)
+    }
+
+    func testArtistPaginationCancellationCannotAppendToANewQuery() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "initial"
+        let firstPage = (0..<SearchViewModel.artistPageSize).map {
+            VKArtist(id: "artist-\($0)", name: "Mock \($0)")
+        }
+        model.submitArtists { _, _, _ in firstPage }
+        await waitUntil { !model.isLoadingArtists }
+        var reply: CheckedContinuation<[VKArtist], Never>?
+        var wasCancelled = false
+        let pagination = Task { @MainActor in
+            await model.loadMoreArtists { _, _, _ in
+                let result = await withCheckedContinuation { reply = $0 }
+                wasCancelled = Task.isCancelled
+                return result
+            }
+        }
+        await waitUntil { reply != nil }
+        XCTAssertTrue(model.isLoadingMoreArtists)
+        model.query = "replacement"
+        XCTAssertFalse(model.isLoadingMoreArtists)
+        model.submitArtists { _, _, _ in [VKArtist(id: "replacement", name: "Replacement")] }
+        reply?.resume(returning: [VKArtist(id: "stale", name: "Stale")])
+        await pagination.value
+        await waitUntil { !model.isLoadingArtists }
+        XCTAssertTrue(wasCancelled)
+        XCTAssertEqual(model.artists.map(\.id), ["replacement"])
+        XCTAssertNil(model.artistErrorMessage)
+    }
+
+    func testArtistFailureRetryDoesNotAffectOtherScopes() async {
+        let context = makeModel(debounce: .zero)
+        defer { context.defaults.removePersistentDomain(forName: context.suite) }
+        let model = context.model
+        model.query = "music"
+        model.submit { _, _, _ in Self.page(items: [Self.track(id: 17)]) }
+        model.submitArtists { _, _, _ in throw APIError.timedOut }
+        await waitUntil { !model.isLoading && !model.isLoadingArtists }
+        guard case .failure = model.presentation(for: .artists).state else {
+            return XCTFail("Artists must expose their own request failure")
+        }
+        XCTAssertTrue(model.presentation(for: .artists).offersVPNHelp)
+        XCTAssertFalse(model.presentation(for: .artists).retryLoadsNextPage)
+        XCTAssertEqual(model.presentation(for: .tracks).state, .results)
+        model.submitArtists { _, _, _ in throw URLError(.cancelled) }
+        await waitUntil { !model.isLoadingArtists }
+        XCTAssertNil(model.artistErrorMessage)
+        XCTAssertFalse(model.presentation(for: .artists).offersVPNHelp)
+        model.submitArtists { _, _, _ in [VKArtist(id: "one", name: "One")] }
+        await waitUntil { !model.isLoadingArtists }
+        XCTAssertEqual(model.presentation(for: .artists).state, .results)
+        XCTAssertEqual(model.tracks.map(\.id), ["10_17"])
     }
 
     private func makeModel(

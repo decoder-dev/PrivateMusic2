@@ -861,6 +861,7 @@ struct EqualizerSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showRouteHint = false
     @State private var routeHintToken = UUID()
+    @State private var audioPresetTransfer = AudioPresetTransferState()
 
     private let frequencies = [
         "31", "62", "125", "250", "500",
@@ -906,6 +907,11 @@ struct EqualizerSettingsView: View {
                     }
                 }
             }
+
+            AudioPresetFileSection(
+                transfer: audioPresetTransfer,
+                onProcessingEnabled: showProcessingRouteHint
+            )
 
             Section(L10n.text("preamp")) {
                 VStack(spacing: 5) {
@@ -977,6 +983,7 @@ struct EqualizerSettingsView: View {
         .labelStyle(AccentIconLabelStyle())
         .background(ThemeBackground())
         .navigationTitle(L10n.text("equalizer"))
+        .modifier(AudioPresetFilePresentation(transfer: audioPresetTransfer))
         .audioProcessingRouteHintOverlay(isPresented: $showRouteHint)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
