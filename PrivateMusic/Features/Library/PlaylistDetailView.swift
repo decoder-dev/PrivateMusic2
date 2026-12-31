@@ -15,10 +15,12 @@ struct PlaylistDetailView: View {
     @State private var showingEditor = false
     init(playlist: Playlist, loadedTracks: [Track]? = nil) {
         _playlist = State(initialValue: playlist)
-        _model = State(initialValue: PlaylistDetailViewModel(loadedTracks: loadedTracks))
+        _model = State(initialValue: CollectionDetailTrackModel(loadedTracks: loadedTracks))
     }
-    @State private var model = PlaylistDetailViewModel()
+    @State private var model = CollectionDetailTrackModel()
     @State private var showsNavTitle = false
+    @State private var trackSearchQuery = ""
+    @State private var searchRetry = 0
     @State private var showsDeleteConfirmation = false
     @State private var isDeletingPlaylist = false
     @State private var deleteErrorMessage: String?
@@ -26,10 +28,10 @@ struct PlaylistDetailView: View {
 
     var body: some View {
         Group {
-            if model.tracks.isEmpty && (!model.hasLoaded || model.isLoading) {
+            if model.tracks.isEmpty && (!model.hasLoaded || model.isLoading) && !model.hasMorePages {
                 ProgressView(L10n.text("loading_tracks"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = model.errorMessage, model.tracks.isEmpty {
+            } else if let error = model.errorMessage, model.tracks.isEmpty, !model.hasMorePages {
                 EmptyStateView(
                     title: "could_not_open_playlist",
                     systemImage: "wifi.exclamationmark",
@@ -38,7 +40,7 @@ struct PlaylistDetailView: View {
                     actionTitle: "action.retry",
                     action: { Task { await load(force: true) } }
                 )
-            } else if model.hasLoaded && model.tracks.isEmpty {
+            } else if model.hasLoaded && model.tracks.isEmpty && !model.hasMorePages {
                 EmptyStateView(
                     title: playlist.title,
                     systemImage: "music.note",
@@ -51,6 +53,11 @@ struct PlaylistDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemeBackground())
+        .searchable(
+            text: $trackSearchQuery,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: L10n.text("collection.search.playlist")
+        )
         .clearsMiniPlayer(includingWhenDockReservesSpace: true)
         .collapsingInlineNavigationTitle(
             playlist.title,
@@ -179,20 +186,57 @@ struct PlaylistDetailView: View {
         )
     }
 
+    private var isSearching: Bool {
+        !CollectionDetailSearchPolicy.normalized(trackSearchQuery).isEmpty
+    }
+
+    private var visibleTracks: [Track] {
+        CollectionDetailSearchPolicy.matching(model.tracks, query: trackSearchQuery)
+    }
+
+    private var searchRequest: CollectionDetailSearchRequest {
+        CollectionDetailSearchRequest(
+            query: CollectionDetailSearchPolicy.normalized(trackSearchQuery),
+            revision: model.revision,
+            retry: searchRetry
+        )
+    }
+
+    /// A filtered queue is still from this collection, but is not the whole
+    /// playlist/album; clearing the query lets the header start the full list.
+    private var searchQueueSource: QueueSource {
+        guard isSearching else { return currentSource }
+        return .playlist(title: L10n.format("collection.search.queue", playlist.title))
+    }
+
+    private func retrySearchOrPage() {
+        if isSearching {
+            searchRetry += 1
+        } else {
+            Task { await loadMore() }
+        }
+    }
+
     private var playlistList: some View {
-        List {
-            Section {
-                playlistHeader
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
-                    .listRowSeparator(.hidden)
+        let results = visibleTracks
+        let source = searchQueueSource
+        let allowsContinuation = CollectionDetailSearchPolicy.allowsContinuation(query: trackSearchQuery)
+        return List {
+            if !isSearching {
+                Section {
+                    playlistHeader
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                                 bottom: 6, trailing: PremiumLayout.screenPadding))
+                        .listRowSeparator(.hidden)
+                }
             }
-            ForEach(model.tracks) { track in
+            ForEach(results) { track in
                 TrackRow(
                     track: track,
-                    queue: model.tracks,
-                    source: .playlist(title: playlist.title)
+                    queue: results,
+                    source: source,
+                    allowsContinuation: allowsContinuation
                 )
                 .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
@@ -210,37 +254,39 @@ struct PlaylistDetailView: View {
                     }
                 }
                 .onAppear {
-                    guard track.id == model.tracks.last?.id else {
+                    guard !isSearching, model.paginationErrorMessage == nil,
+                          track.id == model.tracks.last?.id else {
                         return
                     }
                     Task { await loadMore() }
                 }
             }
-            if !model.tracks.isEmpty, let error = model.errorMessage {
-                Button {
-                    // A failed refresh or removal leaves no page to continue
-                    // from — reload instead of calling a no-op.
-                    Task {
-                        if model.hasMorePages {
-                            await loadMore()
-                        } else {
-                            await load(force: true)
-                        }
-                    }
-                } label: {
-                    Label(error, systemImage: "arrow.clockwise")
-                        .font(.subheadline)
-                        .multilineTextAlignment(.leading)
-                }
+            if model.isLoading || model.isLoadingMore || model.hasMorePages
+                || model.errorMessage != nil || model.paginationErrorMessage != nil
+                || (isSearching && results.isEmpty) {
+                CollectionDetailSearchFooter(
+                    model: model,
+                    isSearching: isSearching,
+                    resultsAreEmpty: results.isEmpty,
+                    searchingTitle: "collection.search.scanning.playlist",
+                    loadMore: retrySearchOrPage,
+                    retryPage: retrySearchOrPage,
+                    reload: { Task { await load(force: true) } }
+                )
                 .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
-                                             bottom: 6, trailing: PremiumLayout.screenPadding))
+                .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                         bottom: 6, trailing: PremiumLayout.screenPadding))
                 .listRowSeparator(.hidden)
             }
         }
         .listStyle(.plain)
         .contentMargins(.top, 0, for: .scrollContent)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .task(id: searchRequest) {
+            guard isSearching, sessionStore.accessToken != nil else { return }
+            await model.loadAllForSearch(operation: trackPage)
+        }
     }
 
     private var playlistHeader: some View {
@@ -488,13 +534,15 @@ struct PlaylistDetailView: View {
     }
 
     private func remove(_ track: Track) async {
-        guard let token = sessionStore.accessToken else { return }
-        await model.remove(
-            track,
-            playlist: playlist,
-            service: environment.musicService,
-            accessToken: token
-        )
+        guard sessionStore.accessToken != nil else { return }
+        let removed = await model.remove(track) {
+            try await environment.withAuthorizedToken { token in
+                try await environment.musicService.remove(
+                    track, from: playlist, accessToken: token
+                )
+            }
+        }
+        if removed { MusicLibraryEvents.postPlaylistsChanged() }
     }
 
     private func deletePlaylist() async {
@@ -537,112 +585,14 @@ struct PlaylistDetailView: View {
 
     private func loadMore() async {
         guard sessionStore.accessToken != nil else { return }
-        await model.loadMore { offset in
-            try await environment.withAuthorizedToken { token in
-                try await environment.musicService.playlistTracks(
-                    playlist,
-                    accessToken: token,
-                    offset: offset,
-                    count: 100
-                )
-            }
-        }
-    }
-}
-
-@MainActor
-@Observable
-private final class PlaylistDetailViewModel {
-    private(set) var tracks: [Track] = []
-    private(set) var isLoading = false
-    private(set) var isLoadingMore = false
-    private(set) var hasLoaded = false
-    var errorMessage: String?
-    private var nextOffset: Int?
-    var hasMorePages: Bool { nextOffset != nil }
-
-    init(loadedTracks: [Track]? = nil) {
-        var seen = Set<String>()
-        tracks = (loadedTracks ?? []).filter { seen.insert($0.id).inserted }
-        hasLoaded = loadedTracks != nil
+        await model.loadMore(operation: trackPage)
     }
 
-    func load(
-        force: Bool = false,
-        operation: () async throws -> MusicPage<Track>
-    ) async {
-        guard !isLoading, !isLoadingMore,
-              force || tracks.isEmpty else { return }
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let page = try await operation()
-            // VK can list one track twice; duplicate ids break ForEach.
-            var seen = Set<String>()
-            tracks = page.items.filter { seen.insert($0.id).inserted }
-            nextOffset = page.nextOffset
-            errorMessage = nil
-            hasLoaded = true
-        } catch is CancellationError {
-            return
-        } catch {
-            errorMessage = error.localizedDescription
-            hasLoaded = true
-        }
-    }
-
-    func loadMore(
-        operation: (Int) async throws -> MusicPage<Track>
-    ) async {
-        guard !isLoading,
-              !isLoadingMore,
-              let offset = nextOffset else {
-            return
-        }
-        isLoadingMore = true
-        defer { isLoadingMore = false }
-        do {
-            let page = try await operation(offset)
-            // The last page has no `nextOffset` but still carries items:
-            // append first, then decide whether to keep paging.
-            var known = Set(tracks.map(\.id))
-            tracks.append(contentsOf: page.items.filter {
-                known.insert($0.id).inserted
-            })
-            // Defect 17: the offset must strictly advance, otherwise a
-            // server quirk would loop the same page forever.
-            nextOffset = page.nextOffset.flatMap { $0 > offset ? $0 : nil }
-            errorMessage = nil
-        } catch is CancellationError {
-            return
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func remove(
-        _ track: Track,
-        playlist: Playlist,
-        service: any MusicService,
-        accessToken: String
-    ) async {
-        do {
-            try await service.remove(
-                track,
-                from: playlist,
-                accessToken: accessToken
+    private func trackPage(offset: Int) async throws -> MusicPage<Track> {
+        try await environment.withAuthorizedToken { token in
+            try await environment.musicService.playlistTracks(
+                playlist, accessToken: token, offset: offset, count: 100
             )
-            let before = tracks.count
-            tracks.removeAll { $0.id == track.id }
-            // The server list shifted down; keep the next page aligned.
-            let removed = before - tracks.count
-            nextOffset = nextOffset.map { max($0 - removed, 0) }
-            MusicLibraryEvents.postPlaylistsChanged()
-            errorMessage = nil
-        } catch is CancellationError {
-            return
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 }

@@ -28,6 +28,8 @@ struct LibraryView: View {
     @State private var tracks = TrackCollectionViewModel(source: .library)
     @State private var playlists = PlaylistLibraryViewModel()
     @State private var trackSearchQuery = ""
+    @State private var trackSortOrder: LibraryTrackSortOrder = .library
+    @State private var downloadedOnly = false
     @State private var section: LibrarySection
     @AppStorage("library.collectionGrid") private var collectionGrid = true
 
@@ -120,12 +122,24 @@ struct LibraryView: View {
                             Text(L10n.text("library.tracks"))
                                 .font(BubbleType.section)
                             Spacer()
-                            Text("\(tracks.totalCount)")
+                            Text("\(trackDisplayPolicy.requiresAllPages ? visible.count : tracks.totalCount)")
                                 .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            shuffleLibraryButton
+                            shuffleLibraryButton(isEmpty: visible.isEmpty)
                         }
                         .padding(.bottom, LibraryShelfMetrics.headerSpacing)
+
+                        LibraryTrackOptionsBar(
+                            sortOrder: $trackSortOrder,
+                            downloadedOnly: $downloadedOnly,
+                            showsOfflineFilter: OfflineDownloadsFeature.showsControls
+                        )
+                        if isLibraryDisplayIncomplete && !tracks.tracks.isEmpty {
+                            Text(L10n.format("library.track_scope.partial", tracks.tracks.count, tracks.totalCount))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.bottom, 8)
+                        }
 
                         if tracks.isLoading && tracks.tracks.isEmpty {
                             trackSkeleton
@@ -152,13 +166,14 @@ struct LibraryView: View {
                             )
                             .frame(minHeight: 260)
                         } else if visible.isEmpty && isSearchingLibrary {
-                            ProgressView(L10n.text("searching"))
+                            ProgressView(L10n.text(trackDisplayPolicy.query.isEmpty ? "library.track_scope.loading" : "searching"))
                                 .frame(maxWidth: .infinity, minHeight: 220)
                         } else if visible.isEmpty && tracks.errorMessage == nil {
                             EmptyStateView(
-                                title: "no_results",
-                                systemImage: "magnifyingglass",
-                                description: "try_changing_your_query"
+                                title: trackDisplayPolicy.downloadedOnly ? "library.track_filter.no_offline" : "no_results",
+                                systemImage: trackDisplayPolicy.downloadedOnly ? "arrow.down.circle" : "magnifyingglass",
+                                description: trackDisplayPolicy.downloadedOnly
+                                    ? "library.track_filter.empty_hint" : "try_changing_your_query"
                             )
                             .frame(minHeight: 220)
                         } else {
@@ -188,10 +203,10 @@ struct LibraryView: View {
                                         if tracks.nextPageOffset == nil {
                                             await loadTracks(force: true)
                                         }
-                                        if normalizedTrackQuery.isEmpty {
-                                            await loadNextTrackPage()
-                                        } else {
+                                        if trackDisplayPolicy.requiresAllPages {
                                             await searchRemainingLibrary()
+                                        } else {
+                                            await loadNextTrackPage()
                                         }
                                     }
                                 }
@@ -200,9 +215,20 @@ struct LibraryView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 16)
                         } else if !visible.isEmpty && isSearchingLibrary {
-                            ProgressView(L10n.text("searching"))
+                            ProgressView(L10n.text(trackDisplayPolicy.query.isEmpty ? "library.track_scope.loading" : "searching"))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 16)
+                        } else if !trackDisplayPolicy.requiresAllPages,
+                                  tracks.nextPageOffset != nil {
+                            // Returning to VK order can leave the final row
+                            // onscreen without firing its onAppear again.
+                            Button(L10n.text("library.track_scope.more")) {
+                                Task { await loadNextTrackPage() }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(tracks.isLoading || tracks.isLoadingMore || sessionStore.accessToken == nil)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
                         }
                     }
                 }
@@ -371,8 +397,11 @@ struct LibraryView: View {
         .task(id: sessionStore.accessToken) {
             await load(force: true)
         }
-        .task(id: LibrarySearchRequest(query: searchesTracks ? normalizedTrackQuery : "", revision: tracks.revision)) {
-            guard searchesTracks, !normalizedTrackQuery.isEmpty else { return }
+        .task(id: LibraryTrackDisplayRequest(
+            policy: searchesTracks ? trackDisplayPolicy : LibraryTrackDisplayPolicy(),
+            revision: tracks.revision
+        )) {
+            guard searchesTracks, trackDisplayPolicy.requiresAllPages, sessionStore.accessToken != nil else { return }
             do { try await Task.sleep(for: .milliseconds(300)) }
             catch { return }
             await searchRemainingLibrary()
@@ -723,7 +752,7 @@ struct LibraryView: View {
     /// showed people missing an icon-only glyph next to «Треки», so the
     /// control now carries its own visible caption instead of relying on
     /// the accessibility label alone.
-    private var shuffleLibraryButton: some View {
+    private func shuffleLibraryButton(isEmpty: Bool) -> some View {
         Button {
             Haptics.selection()
             shuffleLibrary()
@@ -735,7 +764,7 @@ struct LibraryView: View {
         }
         .buttonStyle(.bordered)
         .tint(settings.accent)
-        .disabled(filteredTracks.isEmpty)
+        .disabled(isEmpty)
         .accessibilityLabel(L10n.text("shuffle"))
         .accessibilityHint(
             L10n.text("starts_playing_tracks_in_random_order")
@@ -751,7 +780,7 @@ struct LibraryView: View {
             continuation: continuation?.advance,
             prefetchContinuation: continuation?.prefetch,
             source: .library,
-            allowsContinuation: LibrarySearchPolicy.allowsContinuation(query: trackSearchQuery)
+            allowsContinuation: trackDisplayPolicy.allowsContinuation
         )
     }
 
@@ -761,19 +790,35 @@ struct LibraryView: View {
         LibrarySearchPolicy.normalized(trackSearchQuery)
     }
 
-    private var isSearchingLibrary: Bool {
-        !normalizedTrackQuery.isEmpty && tracks.errorMessage == nil
-            && (tracks.isLoading || tracks.isLoadingMore || tracks.nextPageOffset != nil)
+    private var trackDisplayPolicy: LibraryTrackDisplayPolicy {
+        LibraryTrackDisplayPolicy(
+            query: trackSearchQuery,
+            sortOrder: trackSortOrder,
+            downloadedOnly: OfflineDownloadsFeature.showsControls && downloadedOnly
+        )
     }
 
-    /// Remaining pages are searched independently of the visible rows.
+    private var hasPendingLibraryPages: Bool {
+        tracks.isLoading || tracks.isLoadingMore || tracks.nextPageOffset != nil
+    }
+
+    private var isLibraryDisplayIncomplete: Bool {
+        trackDisplayPolicy.requiresAllPages
+            && (hasPendingLibraryPages || tracks.tracks.count < tracks.totalCount)
+    }
+
+    private var isSearchingLibrary: Bool {
+        trackDisplayPolicy.requiresAllPages && tracks.errorMessage == nil
+            && hasPendingLibraryPages
+    }
+
+    /// Scan remaining pages independently of visible rows. Check files once
+    /// per snapshot; a manifest record alone does not prove offline access.
     private var filteredTracks: [Track] {
-        let normalized = normalizedTrackQuery
-        guard !normalized.isEmpty else { return tracks.tracks }
-        return tracks.tracks.filter {
-            $0.title.localizedCaseInsensitiveContains(normalized)
-                || $0.artist.localizedCaseInsensitiveContains(normalized)
-        }
+        let policy = trackDisplayPolicy
+        let availableOfflineIDs = policy.downloadedOnly
+            ? Set(offlineStore.availableRecords.map(\.track.id)) : []
+        return policy.visibleTracks(in: tracks.tracks, availableOfflineIDs: availableOfflineIDs)
     }
 
     /// Reached through `AppEnvironment` on purpose. Observing the index
@@ -1437,7 +1482,8 @@ struct LibraryView: View {
     /// inheriting a shuffle another screen had turned on, and then
     /// continuing into recommendations instead of the next library page.
     private func playLibraryTrack(_ track: Track) {
-        let queue = filteredTracks.isEmpty ? tracks.tracks : filteredTracks
+        let queue = filteredTracks
+        guard queue.contains(where: { $0.id == track.id }) else { return }
         let continuation = libraryContinuation(after: queue)
         environment.player.play(
             track,
@@ -1445,20 +1491,19 @@ struct LibraryView: View {
             continuation: continuation?.advance,
             prefetchContinuation: continuation?.prefetch,
             source: .library,
-            allowsContinuation: LibrarySearchPolicy.allowsContinuation(query: trackSearchQuery)
+            allowsContinuation: trackDisplayPolicy.allowsContinuation
         )
     }
 
-    /// Continues in VK library order once the loaded window runs out. Nil
-    /// while a search filter is active: the rest of the library does not
-    /// belong behind a filtered list.
+    /// Continues in VK library order once the loaded window runs out. Never
+    /// append an unfiltered/unsorted page behind a custom display snapshot.
     private func libraryContinuation(
         after queue: [Track]
     ) -> (
         advance: () async throws -> [Track],
         prefetch: () async throws -> [Track]
     )? {
-        guard LibrarySearchPolicy.allowsContinuation(query: trackSearchQuery),
+        guard trackDisplayPolicy.allowsContinuation,
               queue.count == tracks.tracks.count,
               let offset = tracks.nextPageOffset else {
             return nil
@@ -1624,7 +1669,7 @@ struct LibraryView: View {
     }
 
     private func loadMoreIfNeeded(after track: Track) {
-        guard normalizedTrackQuery.isEmpty,
+        guard !trackDisplayPolicy.requiresAllPages,
               track.id == tracks.tracks.last?.id,
               sessionStore.accessToken != nil,
               paginationTask == nil else {

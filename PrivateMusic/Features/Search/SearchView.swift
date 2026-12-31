@@ -45,11 +45,14 @@ struct SearchView: View {
                 scheduleSearch()
             }
             .onChange(of: scope) { _ in
-                loadAlbumsIfNeeded()
-                loadPlaylistsIfNeeded()
+                loadSelectedScopeIfNeeded()
+            }
+            .task {
+                if isActive { loadSelectedScopeIfNeeded() }
             }
             .onChange(of: isActive) { active in
                 if active {
+                    loadSelectedScopeIfNeeded()
                     // iOS 26 `Tab(role: .search)` already presents the
                     // system field. Forcing `isPresented` here races the
                     // role and misses the first activation because tab
@@ -481,9 +484,9 @@ struct SearchView: View {
         List {
             searchTopAnchor
             savedLyricsSection
-            ForEach(model.artists, id: \.self) { artist in
+            ForEach(model.artists) { artist in
                 NavigationLink {
-                    ArtistView(artist: artist)
+                    ArtistView(artist: artist.name, selectedArtist: artist)
                 } label: {
                     searchArtistRow(artist)
                 }
@@ -491,8 +494,8 @@ struct SearchView: View {
                     .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
                                              bottom: 6, trailing: PremiumLayout.screenPadding))
                 .onAppear {
-                    if artist == model.artists.last {
-                        loadMore()
+                    if artist.id == model.artists.last?.id {
+                        loadMoreArtists()
                     }
                 }
             }
@@ -642,12 +645,12 @@ struct SearchView: View {
         )
     }
 
-    private func searchArtistRow(_ artist: String) -> some View {
+    private func searchArtistRow(_ artist: VKArtist) -> some View {
         AppGroupedRow(minHeight: 64) {
             HStack(spacing: BubbleSpacing.m) {
-                ArtistArtwork(name: artist)
+                ArtistArtwork(name: artist.name, url: ArtistArtworkPolicy.portraitURL(for: artist))
                 VStack(alignment: .leading, spacing: BubbleSpacing.xs) {
-                    Text(artist)
+                    Text(artist.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
@@ -725,21 +728,21 @@ struct SearchView: View {
 
     private func scheduleSearch() {
         guard sessionStore.accessToken != nil else { return }
-        model.schedule(operation: search)
-        if scope == .albums {
-            model.scheduleAlbums(operation: searchAlbums)
-        } else if scope == .playlists {
-            model.schedulePlaylists(operation: searchPlaylists)
+        switch scope {
+        case .tracks: model.schedule(operation: search)
+        case .artists: model.scheduleArtists(operation: searchArtists)
+        case .albums: model.scheduleAlbums(operation: searchAlbums)
+        case .playlists: model.schedulePlaylists(operation: searchPlaylists)
         }
     }
 
     private func submitSearch() {
         guard sessionStore.accessToken != nil else { return }
-        model.submit(operation: search)
-        if scope == .albums {
-            model.submitAlbums(operation: searchAlbums)
-        } else if scope == .playlists {
-            model.submitPlaylists(operation: searchPlaylists)
+        switch scope {
+        case .tracks: model.submit(operation: search)
+        case .artists: model.submitArtists(operation: searchArtists)
+        case .albums: model.submitAlbums(operation: searchAlbums)
+        case .playlists: model.submitPlaylists(operation: searchPlaylists)
         }
     }
 
@@ -749,7 +752,8 @@ struct SearchView: View {
             loadMoreInSelectedScope()
         } else {
             switch scope {
-            case .tracks, .artists: model.submit(operation: search)
+            case .tracks: model.submit(operation: search)
+            case .artists: model.submitArtists(operation: searchArtists)
             case .albums: model.submitAlbums(operation: searchAlbums)
             case .playlists: model.submitPlaylists(operation: searchPlaylists)
             }
@@ -758,23 +762,23 @@ struct SearchView: View {
 
     private func loadMoreInSelectedScope() {
         switch scope {
-        case .tracks, .artists: loadMore()
+        case .tracks: loadMore()
+        case .artists: loadMoreArtists()
         case .albums: loadMoreAlbums()
         case .playlists: loadMorePlaylists()
         }
     }
 
-    private func loadAlbumsIfNeeded() {
-        guard sessionStore.accessToken != nil, scope == .albums,
-              model.needsAlbumSearch else { return }
-        model.submitAlbums(operation: searchAlbums)
-    }
-
-    private func loadPlaylistsIfNeeded() {
+    private func loadSelectedScopeIfNeeded() {
         guard sessionStore.accessToken != nil,
-              scope == .playlists,
-              model.needsPlaylistSearch else { return }
-        model.submitPlaylists(operation: searchPlaylists)
+              model.normalizedQuery.count >= SearchViewModel.minimumQueryLength else { return }
+        switch scope {
+        case .tracks where model.needsTrackSearch: model.submit(operation: search)
+        case .artists where model.needsArtistSearch: model.submitArtists(operation: searchArtists)
+        case .albums where model.needsAlbumSearch: model.submitAlbums(operation: searchAlbums)
+        case .playlists where model.needsPlaylistSearch: model.submitPlaylists(operation: searchPlaylists)
+        default: break
+        }
     }
 
     private func search(
@@ -784,6 +788,21 @@ struct SearchView: View {
     ) async throws -> MusicPage<Track> {
         try await environment.withAuthorizedToken { token in
             try await environment.musicService.search(
+                query: query,
+                accessToken: token,
+                offset: offset,
+                count: count
+            )
+        }
+    }
+
+    private func searchArtists(
+        query: String,
+        offset: Int,
+        count: Int
+    ) async throws -> [VKArtist] {
+        try await environment.withAuthorizedToken { token in
+            try await environment.musicService.searchArtists(
                 query: query,
                 accessToken: token,
                 offset: offset,
@@ -869,6 +888,13 @@ struct SearchView: View {
         guard sessionStore.accessToken != nil else { return }
         Task {
             await model.loadMore(operation: search)
+        }
+    }
+
+    private func loadMoreArtists() {
+        guard sessionStore.accessToken != nil else { return }
+        Task {
+            await model.loadMoreArtists(operation: searchArtists)
         }
     }
 

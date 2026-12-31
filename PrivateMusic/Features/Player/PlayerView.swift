@@ -1594,6 +1594,8 @@ struct PlayerActionsSheet: View {
     @State private var systemVolume = SystemVolumeObserver()
     @State private var showsSleepTimerOptions = false
     @State private var showsShareCard = false
+    @State private var showsPlaybackDetails = false
+    @State private var playbackDetails: PlaybackDetailsSnapshot?
     let onDismiss: () -> Void
     let onLibrary: () -> Void
     let onQueue: () -> Void
@@ -1644,6 +1646,10 @@ struct PlayerActionsSheet: View {
                                 actionTile("mix_from_track", systemImage: "dot.radiowaves.up.forward", action: onMixFromTrack)
                             }
                             actionTile("snippet", systemImage: "waveform", action: onSnippet)
+                            actionTile("player.playback_details", systemImage: "info.circle") {
+                                playbackDetails = player.playbackDetailsSnapshot(for: track.id)
+                                showsPlaybackDetails = true
+                            }
                         }
 
                         sectionTitle("track_actions")
@@ -1714,6 +1720,9 @@ struct PlayerActionsSheet: View {
         .presentationDragIndicator(.visible)
         .sheet(isPresented: $showsShareCard) {
             TrackShareCardSheet(track: track)
+        }
+        .sheet(isPresented: $showsPlaybackDetails) {
+            PlaybackDetailsView(track: track, snapshot: playbackDetails)
         }
         .confirmationDialog(
             L10n.text("stop_playback_in"),
