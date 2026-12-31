@@ -9,7 +9,8 @@ final class AudioSettingsPresetTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(Set(json.keys), [
             "format", "version", "equalizerEnabled", "equalizerGains", "equalizerPreamp",
-            "loudnessNormalization", "dynamicRangeCompression", "spatialAudioEnabled", "spatialAudioIntensity"
+            "loudnessNormalization", "dynamicRangeCompression", "spatialAudioEnabled", "spatialAudioIntensity",
+            "crossfeedEnabled", "crossfeedIntensity"
         ])
         XCTAssertEqual(json["format"] as? String, AudioSettingsPreset.formatIdentifier)
         XCTAssertEqual(json["version"] as? Int, AudioSettingsPreset.currentVersion)
@@ -22,7 +23,7 @@ final class AudioSettingsPresetTests: XCTestCase {
         XCTAssertThrowsError(try AudioSettingsPreset.decode(wrongFormat)) {
             XCTAssertEqual($0 as? AudioSettingsPreset.Failure, .invalidFormat)
         }
-        let futureVersion = try replacing("version", with: 2, in: preset)
+        let futureVersion = try replacing("version", with: AudioSettingsPreset.currentVersion + 1, in: preset)
         XCTAssertThrowsError(try AudioSettingsPreset.decode(futureVersion)) {
             XCTAssertEqual($0 as? AudioSettingsPreset.Failure, .unsupportedVersion)
         }
@@ -42,7 +43,10 @@ final class AudioSettingsPresetTests: XCTestCase {
             ("equalizerPreamp", 6.01),
             ("equalizerPreamp", -12.01),
             ("spatialAudioIntensity", 1.01),
-            ("spatialAudioIntensity", -0.01)
+            ("spatialAudioIntensity", -0.01),
+            ("crossfeedIntensity", 1.01),
+            ("crossfeedIntensity", -0.01),
+            ("crossfeedEnabled", true)
         ]
         for (key, value) in cases {
             let data = try replacing(key, with: value, in: preset)
@@ -59,6 +63,35 @@ final class AudioSettingsPresetTests: XCTestCase {
             spatialAudioEnabled: false,
             spatialAudioIntensity: 0
         ))
+    }
+
+    func testLegacyVersionOneMigratesWithoutEnablingCrossfeed() throws {
+        let preset = try samplePreset()
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: preset.encoded()) as? [String: Any])
+        legacy["version"] = 1
+        legacy.removeValue(forKey: "crossfeedEnabled")
+        legacy.removeValue(forKey: "crossfeedIntensity")
+        let migrated = try AudioSettingsPreset.decode(JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(migrated, preset)
+        XCTAssertEqual(migrated.version, AudioSettingsPreset.currentVersion)
+        XCTAssertFalse(migrated.crossfeedEnabled)
+        XCTAssertEqual(migrated.crossfeedIntensity, HeadphoneCrossfeedDSP.defaultIntensity)
+        let reencoded = try XCTUnwrap(JSONSerialization.jsonObject(with: migrated.encoded()) as? [String: Any])
+        XCTAssertEqual(reencoded["version"] as? Int, 2)
+        XCTAssertEqual(reencoded["crossfeedEnabled"] as? Bool, false)
+    }
+
+    func testCrossfeedPresetRoundTripsWithoutSpatial() throws {
+        let preset = try AudioSettingsPreset(
+            equalizerEnabled: false, equalizerGains: Array(repeating: 0, count: 10), equalizerPreamp: 0,
+            loudnessNormalization: false, dynamicRangeCompression: false,
+            spatialAudioEnabled: false, spatialAudioIntensity: 0.7,
+            crossfeedEnabled: true, crossfeedIntensity: 0.6
+        )
+        XCTAssertEqual(try AudioSettingsPreset.decode(preset.encoded()), preset)
+        var missing = try XCTUnwrap(JSONSerialization.jsonObject(with: preset.encoded()) as? [String: Any])
+        missing.removeValue(forKey: "crossfeedEnabled")
+        XCTAssertThrowsError(try AudioSettingsPreset.decode(JSONSerialization.data(withJSONObject: missing)))
     }
 
     func testOversizedDataAndFileRejectedBeforeParsing() throws {

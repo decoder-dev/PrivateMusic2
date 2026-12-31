@@ -92,6 +92,9 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
     let isBuffering: Bool
     let elapsed: TimeInterval
     let duration: TimeInterval
+    /// Actual advancing media rate. Legacy phone payloads omit this field
+    /// and retain their original 1× interpolation behavior.
+    let playbackRate: Double
     let snapshotDate: Date
     let isLiked: Bool
     let isMixQueue: Bool
@@ -111,6 +114,7 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
             && lhs.isBuffering == rhs.isBuffering
             && Self.elapsedBucket(lhs.elapsed) == Self.elapsedBucket(rhs.elapsed)
             && lhs.duration == rhs.duration
+            && lhs.playbackRate == rhs.playbackRate
             && lhs.isLiked == rhs.isLiked
             && lhs.isMixQueue == rhs.isMixQueue
             && lhs.queue == rhs.queue
@@ -166,6 +170,7 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
         isBuffering: Bool,
         elapsed: TimeInterval,
         duration: TimeInterval,
+        playbackRate: Double = 1,
         snapshotDate: Date = Date(),
         isLiked: Bool = false,
         isMixQueue: Bool = false,
@@ -180,6 +185,7 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
         self.isBuffering = isBuffering
         self.elapsed = elapsed
         self.duration = duration
+        self.playbackRate = Self.sanitizedRate(playbackRate)
         self.snapshotDate = snapshotDate
         self.isLiked = isLiked
         self.isMixQueue = isMixQueue
@@ -197,6 +203,7 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
         isBuffering = try container.decodeIfPresent(Bool.self, forKey: .isBuffering) ?? false
         elapsed = try container.decodeIfPresent(TimeInterval.self, forKey: .elapsed) ?? 0
         duration = try container.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? 0
+        playbackRate = Self.sanitizedRate(try container.decodeIfPresent(Double.self, forKey: .playbackRate) ?? 1)
         snapshotDate = try container.decodeIfPresent(Date.self, forKey: .snapshotDate)
             ?? .distantPast
         isLiked = try container.decodeIfPresent(Bool.self, forKey: .isLiked) ?? false
@@ -211,11 +218,18 @@ struct WatchRemoteState: Codable, Equatable, Sendable {
         )
     }
 
+    private static func sanitizedRate(_ rate: Double) -> Double {
+        // Negative/invalid engine values describe no advancing media. Avoid
+        // extrapolating arbitrary rates from malformed remote payloads.
+        guard rate.isFinite, (0...2).contains(rate) else { return 0 }
+        return rate
+    }
+
     func displayedElapsed(at date: Date) -> TimeInterval {
-        guard isPlaying, !isBuffering, snapshotDate != .distantPast else {
+        guard isPlaying, !isBuffering, playbackRate > 0, snapshotDate != .distantPast else {
             return min(max(elapsed, 0), max(duration, 0))
         }
-        let advanced = elapsed + max(0, date.timeIntervalSince(snapshotDate))
+        let advanced = elapsed + max(0, date.timeIntervalSince(snapshotDate)) * playbackRate
         return min(max(advanced, 0), max(duration, 0))
     }
 }

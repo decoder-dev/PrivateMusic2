@@ -17,6 +17,7 @@ final class NowPlayingController {
         track: Track,
         elapsedTime: TimeInterval,
         rate: Float,
+        defaultRate: Float = 1,
         queueCount: Int,
         queueIndex: Int,
         duration: TimeInterval? = nil,
@@ -28,7 +29,7 @@ final class NowPlayingController {
             MPMediaItemPropertyArtist: track.artist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: NowPlayingTimelinePolicy.elapsed(elapsedTime, duration: resolvedDuration),
             MPNowPlayingInfoPropertyPlaybackRate: rate,
-            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: defaultRate,
             MPNowPlayingInfoPropertyMediaType:
                 MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyExternalContentIdentifier: track.id,
@@ -82,7 +83,10 @@ final class NowPlayingController {
         }
     }
 
-    func updatePlayback(elapsedTime: TimeInterval, rate: Float, duration: TimeInterval? = nil, intendsPlayback: Bool? = nil) {
+    func updatePlayback(
+        elapsedTime: TimeInterval, rate: Float, duration: TimeInterval? = nil,
+        intendsPlayback: Bool? = nil, defaultRate: Float? = nil
+    ) {
         guard var info = center.nowPlayingInfo else { return }
         let resolvedDuration = NowPlayingTimelinePolicy.duration(
             actual: duration, fallback: info[MPMediaItemPropertyPlaybackDuration] as? Double ?? 0)
@@ -90,6 +94,7 @@ final class NowPlayingController {
         else { info.removeValue(forKey: MPMediaItemPropertyPlaybackDuration) }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = NowPlayingTimelinePolicy.elapsed(elapsedTime, duration: resolvedDuration)
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        if let defaultRate { info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = defaultRate }
         center.nowPlayingInfo = info
         center.playbackState = (intendsPlayback ?? (rate > 0)) ? .playing : .paused
     }

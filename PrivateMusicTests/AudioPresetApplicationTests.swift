@@ -30,6 +30,22 @@ final class AudioPresetApplicationTests: XCTestCase {
         }
     }
 
+    func testImportedCrossfeedPresetDisablesSpatialAndPersists() throws {
+        try withSettings { settings, defaults in
+            settings.spatialAudioEnabled = true
+            let preset = try AudioSettingsPreset(
+                equalizerEnabled: false, equalizerGains: Array(repeating: 0, count: 10), equalizerPreamp: 0,
+                loudnessNormalization: false, dynamicRangeCompression: false,
+                spatialAudioEnabled: false, spatialAudioIntensity: 0.7,
+                crossfeedEnabled: true, crossfeedIntensity: 0.6
+            )
+            settings.applyAudioSettingsPreset(preset)
+            XCTAssertTrue(settings.headphoneCrossfeedEnabled)
+            XCTAssertFalse(settings.spatialAudioEnabled)
+            XCTAssertEqual(try AppSettings(defaults: defaults).makeAudioSettingsPreset(), preset)
+        }
+    }
+
     func testFileImportWaitsForExplicitApplyAndCancelDoesNotChangeSettings() async throws {
         try await withSettingsAsync { settings in
             let before = try settings.makeAudioSettingsPreset()

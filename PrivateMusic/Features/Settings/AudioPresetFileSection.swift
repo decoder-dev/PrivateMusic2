@@ -19,11 +19,16 @@ final class AudioPresetTransferState {
     func beginExport(settings: AppSettings) {
         statusKey = nil
         do {
-            exportDocument = AudioPresetDocument(preset: try settings.makeAudioSettingsPreset())
-            isExporting = true
+            beginExport(preset: try settings.makeAudioSettingsPreset())
         } catch {
             statusKey = "audio_preset.export_error"
         }
+    }
+
+    func beginExport(preset: AudioSettingsPreset) {
+        statusKey = nil
+        exportDocument = AudioPresetDocument(preset: preset)
+        isExporting = true
     }
 
     func finishExport(_ result: Result<URL, Error>) {
@@ -51,6 +56,12 @@ final class AudioPresetTransferState {
         settings.applyAudioSettingsPreset(pendingPreset)
         self.pendingPreset = nil
         statusKey = "audio_preset.applied"
+    }
+
+    func didSaveNamedImport(_ preset: AudioSettingsPreset) {
+        guard pendingPreset == preset else { return }
+        pendingPreset = nil
+        statusKey = "audio_preset_library.import_saved"
     }
 
     func cancelPending() {
@@ -100,6 +111,7 @@ struct AudioPresetFileSection: View {
     @Environment(AppSettings.self) private var settings
     let transfer: AudioPresetTransferState
     let onProcessingEnabled: () -> Void
+    let onSaveImported: (AudioSettingsPreset) -> Void
 
     var body: some View {
         Section {
@@ -127,10 +139,16 @@ struct AudioPresetFileSection: View {
                 Button {
                     let enablesProcessing = (preset.equalizerEnabled && !settings.equalizerEnabled)
                         || (preset.spatialAudioEnabled && !settings.spatialAudioEnabled)
+                        || (preset.crossfeedEnabled && !settings.headphoneCrossfeedEnabled)
                     transfer.applyPending(to: settings)
                     if enablesProcessing { onProcessingEnabled() }
                 } label: {
                     Label(L10n.text("audio_preset.apply"), systemImage: "checkmark.circle")
+                }
+                Button {
+                    onSaveImported(preset)
+                } label: {
+                    Label(L10n.text("audio_preset_library.save_imported"), systemImage: "plus.circle")
                 }
                 Button(L10n.text("action.cancel"), role: .cancel, action: transfer.cancelPending)
             }

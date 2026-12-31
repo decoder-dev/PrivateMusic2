@@ -8,14 +8,10 @@ struct LocalAudioLibraryView: View {
     @State private var choosing = false
     @State private var importTask: Task<Void, Never>?
     @State private var pendingRemoval: LocalAudioEntry?
+    @State private var editingEntry: LocalAudioEntry?
 
     private var library: LocalAudioLibrary { environment.localAudioLibrary }
-    private var visible: [LocalAudioEntry] {
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return library.entries.filter {
-            search.isEmpty || [$0.title, $0.artist, $0.album ?? ""].contains { $0.localizedStandardContains(search) }
-        }
-    }
+    private var visible: [LocalAudioEntry] { library.matchingEntries(query) }
 
     var body: some View {
         let displayed = visible
@@ -43,14 +39,27 @@ struct LocalAudioLibraryView: View {
             } else {
                 Section(L10n.trackCount(displayed.count)) {
                     ForEach(displayed) { entry in
-                        TrackRow(track: entry.track(in: library.directory), queue: queue,
-                                 source: .localFiles, allowsContinuation: false,
-                                 showsOfflineState: false, showsLikedBadge: false)
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) { pendingRemoval = entry } label: {
-                                    Label(L10n.text("action.delete"), systemImage: "trash")
-                                }
+                        HStack(spacing: BubbleSpacing.s) {
+                            TrackRow(track: entry.track(in: library.directory), queue: queue,
+                                     source: .localFiles, allowsContinuation: false,
+                                     showsOfflineState: false, showsLikedBadge: false)
+                            Button { editingEntry = entry } label: {
+                                Image(systemName: "square.and.pencil")
+                                    .frame(width: 44, height: 44)
+                                    .foregroundStyle(settings.accent)
                             }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(L10n.format("local_audio.metadata.edit_for", entry.title))
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) { pendingRemoval = entry } label: {
+                                Label(L10n.text("action.delete"), systemImage: "trash")
+                            }
+                            Button { editingEntry = entry } label: {
+                                Label(L10n.text("local_audio.metadata.edit"), systemImage: "square.and.pencil")
+                            }
+                            .tint(settings.accent)
+                        }
                     }
                 }
                 .listRowBackground(settings.surfaceColor)
@@ -63,7 +72,7 @@ struct LocalAudioLibraryView: View {
         .background(ThemeBackground())
         .navigationTitle(L10n.text("local_audio.title"))
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: L10n.text("track_or_artist"))
+        .searchable(text: $query, prompt: L10n.text("local_audio.search_prompt"))
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { choosing = true } label: { Image(systemName: "plus") }
@@ -76,6 +85,9 @@ struct LocalAudioLibraryView: View {
             case let .success(urls): importTask = Task { await library.importFiles(urls) }
             case let .failure(error): library.errorMessage = error.localizedDescription
             }
+        }
+        .sheet(item: $editingEntry) { entry in
+            LocalAudioMetadataEditorView(entry: entry, library: library)
         }
         .confirmationDialog(L10n.text("local_audio.remove_title"), isPresented: Binding(
             get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
@@ -97,6 +109,89 @@ struct LocalAudioLibraryView: View {
                 }
                 try await library.remove(entry)
             } catch { library.errorMessage = error.localizedDescription }
+        }
+    }
+}
+
+/// The form edits a value-type draft. Cancelling or swiping it away never
+/// changes the library or the currently playing queue.
+private struct LocalAudioMetadataEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    let entry: LocalAudioEntry
+    let library: LocalAudioLibrary
+    @State private var draft: LocalAudioMetadataDraft
+    @State private var saveError: String?
+
+    init(entry: LocalAudioEntry, library: LocalAudioLibrary) {
+        self.entry = entry
+        self.library = library
+        _draft = State(initialValue: LocalAudioMetadataDraft(entry: entry))
+    }
+
+    private var validationError: String? {
+        do {
+            _ = try draft.validated()
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    var body: some View {
+        NavigationStack {
+            AppForm {
+                Section(L10n.text("title")) {
+                    TextField(L10n.text("title"), text: $draft.title)
+                        .textInputAutocapitalization(.words)
+                        .accessibilityLabel(L10n.text("title"))
+                }
+                Section(L10n.text("artist")) {
+                    TextField(L10n.text("artist"), text: $draft.artist)
+                        .textInputAutocapitalization(.words)
+                        .accessibilityLabel(L10n.text("artist"))
+                }
+                Section {
+                    TextField(L10n.text("local_audio.metadata.optional_album"), text: $draft.album)
+                        .textInputAutocapitalization(.words)
+                        .accessibilityLabel(L10n.text("local_audio.metadata.optional_album"))
+                } header: {
+                    Text(L10n.text("album"))
+                } footer: {
+                    Text(L10n.text("local_audio.metadata.hint"))
+                }
+                if let validationError {
+                    Section {
+                        Text(validationError)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .background(ThemeBackground())
+            .navigationTitle(L10n.text("local_audio.metadata.edit"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("action.cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("action.save"), action: save)
+                        .disabled(validationError != nil)
+                }
+            }
+        }
+        .alert(L10n.text("could_not_save"), isPresented: Binding(
+            get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+        )) {
+            Button(L10n.text("action.ok"), role: .cancel) {}
+        } message: { Text(saveError ?? "") }
+    }
+
+    private func save() {
+        do {
+            try library.updateMetadata(id: entry.id, draft: draft)
+            Haptics.selection()
+            dismiss()
+        } catch {
+            saveError = error.localizedDescription
         }
     }
 }

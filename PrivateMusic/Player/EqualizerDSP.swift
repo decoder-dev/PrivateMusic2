@@ -63,10 +63,14 @@ final class EqualizerDSP: @unchecked Sendable {
     private var isNonInterleaved = false
     private var frameStride = 2
     private var supportsProcessing = false
+    private var supportsCrossfeedProcessing = false
     private var loudnessNormEnabled = false
     private var drcEnabled = false
     private var spatialAudioEnabled = false
     private var spatialAudioIntensity = SpatialAudioDSP.defaultIntensity
+    private var headphoneCrossfeedEnabled = false
+    private var headphoneCrossfeedIntensity = HeadphoneCrossfeedDSP.defaultIntensity
+    private var headphoneCrossfeedAllowed = false
     private var loudnessGain: Float = 1.0
     private var compressorThreshold: Float = 0.5
     private var compressorRatio: Float = 4.0
@@ -98,7 +102,7 @@ final class EqualizerDSP: @unchecked Sendable {
         // Bluetooth / car profiles would otherwise burn CPU and block AirPlay
         // handoff even when every user effect is off. Clarity still rides
         // along when EQ / loudness / DRC / spatial already require a tap.
-        return hasActiveEqualizerProcessing || isSpatialAudioActive
+        return hasActiveEqualizerProcessing || isSpatialAudioActive || isCrossfeedRequested
     }
 
     /// Flat EQ with zero preamp and no loudness/DRC is a no-op — skip the
@@ -113,11 +117,12 @@ final class EqualizerDSP: @unchecked Sendable {
 
     /// Access only while holding `lock`.
     private var hasUserSelectedProcessing: Bool {
-        hasActiveEqualizerProcessing || isSpatialAudioActive
+        hasActiveEqualizerProcessing || isSpatialAudioActive || isCrossfeedRequested
     }
 
-    func setOutputProfile(_ profile: PlaybackOutputToneProfile) {
+    func setOutputProfile(_ profile: PlaybackOutputToneProfile, allowsHeadphoneCrossfeed: Bool = false) {
         lock.lock()
+        headphoneCrossfeedAllowed = allowsHeadphoneCrossfeed
         let changed = outputProfile != profile
         outputProfile = profile
         guard changed else {
@@ -146,7 +151,9 @@ final class EqualizerDSP: @unchecked Sendable {
         loudnessNorm: Bool = false,
         dynamicRangeCompression: Bool = false,
         spatialAudio: Bool = false,
-        spatialIntensity: Double = SpatialAudioDSP.defaultIntensity
+        spatialIntensity: Double = SpatialAudioDSP.defaultIntensity,
+        crossfeed: Bool = false,
+        crossfeedIntensity: Double = HeadphoneCrossfeedDSP.defaultIntensity
     ) {
         lock.lock()
         let normalizedGains = gains.count == Self.frequencies.count
@@ -165,6 +172,8 @@ final class EqualizerDSP: @unchecked Sendable {
         drcEnabled = dynamicRangeCompression
         spatialAudioEnabled = spatialAudio
         spatialAudioIntensity = min(max(spatialIntensity, 0), 1)
+        headphoneCrossfeedEnabled = crossfeed
+        headphoneCrossfeedIntensity = crossfeedIntensity
         guard rebuildRequired else {
             lock.unlock()
             return
@@ -226,6 +235,12 @@ final class EqualizerDSP: @unchecked Sendable {
             && format.mBitsPerChannel == 32
             && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
             && (isNonInterleaved || frameStride >= channelCount)
+        supportsCrossfeedProcessing = supportsProcessing
+            && (format.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0
+            && format.mBytesPerFrame == UInt32(MemoryLayout<Float>.size * (isNonInterleaved ? 1 : 2))
+            && HeadphoneCrossfeedDSP.supportsStereoPCM(
+                channelCount: channelCount, isNonInterleaved: isNonInterleaved, frameStride: frameStride
+            )
         states = [Float](
             repeating: 0,
             count: channelCount * Self.frequencies.count * 4
@@ -243,6 +258,7 @@ final class EqualizerDSP: @unchecked Sendable {
         boomCutStates = [Float](repeating: 0, count: 8)
         sideHighPassState = [Float](repeating: 0, count: 4)
         supportsProcessing = false
+        supportsCrossfeedProcessing = false
         lock.unlock()
     }
 
@@ -255,15 +271,17 @@ final class EqualizerDSP: @unchecked Sendable {
         defer { lock.unlock() }
         let equalizerActive = hasActiveEqualizerProcessing
         let spatialAudioActive = isSpatialAudioActive
+        let crossfeedActive = isCrossfeedRequested && supportsCrossfeedProcessing
         let clarityActive = hasUserSelectedProcessing
             && outputProfile.needsClarityProcessing
         guard supportsProcessing,
-              equalizerActive || spatialAudioActive || clarityActive else {
+              equalizerActive || spatialAudioActive || crossfeedActive || clarityActive else {
             return
         }
 
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-        if isNearlySilent(buffers: buffers, frameCount: frameCount),
+        if (equalizerActive || spatialAudioActive || clarityActive),
+           isNearlySilent(buffers: buffers, frameCount: frameCount),
            !hasSignificantFilterState {
             return
         }
@@ -284,6 +302,8 @@ final class EqualizerDSP: @unchecked Sendable {
                 buffers: buffers,
                 frameCount: frameCount
             )
+        } else if crossfeedActive {
+            processHeadphoneCrossfeed(buffers: buffers, frameCount: frameCount)
         }
     }
 
@@ -503,6 +523,42 @@ final class EqualizerDSP: @unchecked Sendable {
                 sideState
             )
         }
+    }
+
+    private func processHeadphoneCrossfeed(
+        buffers: UnsafeMutableAudioBufferListPointer,
+        frameCount: Int
+    ) {
+        // Only packed Float32 stereo. Validate the entire available data range
+        // before passing pointers to the allocation-free DSP hot path.
+        if isNonInterleaved {
+            guard buffers.count == 2,
+                  buffers[0].mNumberChannels == 1, buffers[1].mNumberChannels == 1,
+                  let bytes = HeadphoneCrossfeedDSP.requiredBytes(frameCount: frameCount, channelsInBuffer: 1),
+                  Int(buffers[0].mDataByteSize) >= bytes, Int(buffers[1].mDataByteSize) >= bytes,
+                  let left = buffers[0].mData, let right = buffers[1].mData else { return }
+            HeadphoneCrossfeedDSP.processPlanar(
+                left: left.assumingMemoryBound(to: Float.self),
+                right: right.assumingMemoryBound(to: Float.self),
+                frameCount: frameCount, intensity: headphoneCrossfeedIntensity
+            )
+        } else {
+            guard buffers.count == 1, let buffer = buffers.first, buffer.mNumberChannels == 2,
+                  let bytes = HeadphoneCrossfeedDSP.requiredBytes(frameCount: frameCount, channelsInBuffer: 2),
+                  Int(buffer.mDataByteSize) >= bytes,
+                  let data = buffer.mData else { return }
+            HeadphoneCrossfeedDSP.processInterleaved(
+                samples: data.assumingMemoryBound(to: Float.self),
+                frameCount: frameCount, intensity: headphoneCrossfeedIntensity
+            )
+        }
+    }
+
+    /// The tap must be requested before it knows the PCM format. The actual
+    /// buffer processing still checks exact stereo and valid buffer sizes.
+    private var isCrossfeedRequested: Bool {
+        headphoneCrossfeedEnabled && headphoneCrossfeedAllowed && !spatialAudioEnabled
+            && HeadphoneCrossfeedDSP.mixAmount(intensity: headphoneCrossfeedIntensity) > 0.000_1
     }
 
     private var isSpatialAudioActive: Bool {

@@ -20,7 +20,10 @@ struct PlaylistDetailView: View {
     @State private var model = CollectionDetailTrackModel()
     @State private var showsNavTitle = false
     @State private var trackSearchQuery = ""
+    @State private var trackSortOrder: LibraryTrackSortOrder = .library
     @State private var searchRetry = 0
+    @State private var selection = CollectionDetailSelection()
+    @State private var selectionMessage: String?
     @State private var showsDeleteConfirmation = false
     @State private var isDeletingPlaylist = false
     @State private var deleteErrorMessage: String?
@@ -59,37 +62,67 @@ struct PlaylistDetailView: View {
             prompt: L10n.text("collection.search.playlist")
         )
         .clearsMiniPlayer(includingWhenDockReservesSpace: true)
+        .onChange(of: trackSearchQuery) { _, _ in selection.clear() }
+        .onChange(of: trackSortOrder) { _, _ in selection.clear() }
+        .onChange(of: sessionStore.accountRevision) { _, _ in selection.clear() }
+        .onChange(of: model.revision) { _, _ in selection.clear() }
+        .onDisappear { selection.clear() }
+        .alert(
+            L10n.text("collection.selection.queue"),
+            isPresented: Binding(
+                get: { selectionMessage != nil },
+                set: { if !$0 { selectionMessage = nil } }
+            )
+        ) {
+            Button(L10n.text("action.ok"), role: .cancel) {}
+        } message: {
+            Text(selectionMessage ?? "")
+        }
         .collapsingInlineNavigationTitle(
             playlist.title,
             isVisible: $showsNavTitle
         )
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if OfflineDownloadsFeature.showsControls,
-                   !model.tracks.isEmpty {
-                    offlineButton
-                }
-                if canManagePlaylist {
-                    Menu {
-                        if isOwnedPlaylist {
-                            Button { showingEditor = true } label: {
-                                Label(L10n.text("edit_playlist"), systemImage: "pencil")
-                            }
+                if selection.isActive {
+                    CollectionDetailSelectionMenu(
+                        selection: $selection, displayedTracks: visibleTracks,
+                        showMessage: { selectionMessage = $0 }
+                    )
+                    Button(L10n.text("done")) { selection.clear() }
+                } else {
+                    if !visibleTracks.isEmpty {
+                        Button(L10n.text("select")) {
+                            selection.begin(accountRevision: sessionStore.accountRevision)
+                            Haptics.selection()
                         }
-                        Button(
-                            role: .destructive,
-                            action: { showsDeleteConfirmation = true }
-                        ) {
-                            Label(
-                                deleteActionTitle,
-                                systemImage: "trash"
-                            )
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
                     }
-                    .disabled(isDeletingPlaylist)
-                    .accessibilityLabel(L10n.text("playlist_actions"))
+                    if OfflineDownloadsFeature.showsControls,
+                       !model.tracks.isEmpty {
+                        offlineButton
+                    }
+                    if canManagePlaylist {
+                        Menu {
+                            if isOwnedPlaylist {
+                                Button { showingEditor = true } label: {
+                                    Label(L10n.text("edit_playlist"), systemImage: "pencil")
+                                }
+                            }
+                            Button(
+                                role: .destructive,
+                                action: { showsDeleteConfirmation = true }
+                            ) {
+                                Label(
+                                    deleteActionTitle,
+                                    systemImage: "trash"
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .disabled(isDeletingPlaylist)
+                        .accessibilityLabel(L10n.text("playlist_actions"))
+                    }
                 }
             }
         }
@@ -190,13 +223,17 @@ struct PlaylistDetailView: View {
         !CollectionDetailSearchPolicy.normalized(trackSearchQuery).isEmpty
     }
 
+    private var displayPolicy: CollectionDetailDisplayPolicy {
+        CollectionDetailDisplayPolicy(query: trackSearchQuery, sortOrder: trackSortOrder)
+    }
+
     private var visibleTracks: [Track] {
-        CollectionDetailSearchPolicy.matching(model.tracks, query: trackSearchQuery)
+        displayPolicy.visibleTracks(in: model.tracks)
     }
 
     private var searchRequest: CollectionDetailSearchRequest {
         CollectionDetailSearchRequest(
-            query: CollectionDetailSearchPolicy.normalized(trackSearchQuery),
+            display: displayPolicy,
             revision: model.revision,
             retry: searchRetry
         )
@@ -210,7 +247,7 @@ struct PlaylistDetailView: View {
     }
 
     private func retrySearchOrPage() {
-        if isSearching {
+        if displayPolicy.requiresAllPages {
             searchRetry += 1
         } else {
             Task { await loadMore() }
@@ -220,9 +257,9 @@ struct PlaylistDetailView: View {
     private var playlistList: some View {
         let results = visibleTracks
         let source = searchQueueSource
-        let allowsContinuation = CollectionDetailSearchPolicy.allowsContinuation(query: trackSearchQuery)
+        let allowsContinuation = displayPolicy.allowsContinuation
         return List {
-            if !isSearching {
+            if !isSearching && !selection.isActive {
                 Section {
                     playlistHeader
                         .listRowBackground(Color.clear)
@@ -231,30 +268,57 @@ struct PlaylistDetailView: View {
                         .listRowSeparator(.hidden)
                 }
             }
-            ForEach(results) { track in
-                TrackRow(
-                    track: track,
-                    queue: results,
-                    source: source,
-                    allowsContinuation: allowsContinuation
-                )
-                .listRowBackground(Color.clear)
+            if !selection.isActive && (!results.isEmpty || trackSortOrder != .library) {
+                CollectionDetailSortMenu(order: $trackSortOrder)
+                    .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
                                              bottom: 6, trailing: PremiumLayout.screenPadding))
-                .swipeActions(edge: .trailing) {
-                    if playlist.ownerID
-                        == sessionStore.session?.userID {
-                        Button(role: .destructive) {
-                            Task {
-                                await remove(track)
+                    .listRowSeparator(.hidden)
+            }
+            if trackSortOrder != .library && model.hasMorePages {
+                Text(L10n.text("collection.sort.partial"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                             bottom: 6, trailing: PremiumLayout.screenPadding))
+                    .listRowSeparator(.hidden)
+            }
+            ForEach(results) { track in
+                Group {
+                    if selection.isActive {
+                        CollectionSelectableTrackRow(
+                            track: track, isSelected: selection.contains(track)
+                        ) {
+                            selection.toggle(track)
+                            Haptics.selection()
+                        }
+                    } else {
+                        TrackRow(
+                            track: track,
+                            queue: results,
+                            source: source,
+                            allowsContinuation: allowsContinuation
+                        )
+                        .swipeActions(edge: .trailing) {
+                            if playlist.ownerID
+                                == sessionStore.session?.userID {
+                                Button(role: .destructive) {
+                                    Task {
+                                        await remove(track)
+                                    }
+                                } label: {
+                                    Label(L10n.text("remove"), systemImage: "minus")
+                                }
                             }
-                        } label: {
-                            Label(L10n.text("remove"), systemImage: "minus")
                         }
                     }
                 }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                         bottom: 6, trailing: PremiumLayout.screenPadding))
                 .onAppear {
-                    guard !isSearching, model.paginationErrorMessage == nil,
+                    guard !displayPolicy.requiresAllPages, model.paginationErrorMessage == nil,
                           track.id == model.tracks.last?.id else {
                         return
                     }
@@ -266,9 +330,9 @@ struct PlaylistDetailView: View {
                 || (isSearching && results.isEmpty) {
                 CollectionDetailSearchFooter(
                     model: model,
-                    isSearching: isSearching,
+                    isSearching: displayPolicy.requiresAllPages,
                     resultsAreEmpty: results.isEmpty,
-                    searchingTitle: "collection.search.scanning.playlist",
+                    searchingTitle: isSearching ? "collection.search.scanning.playlist" : "collection.sort.scanning",
                     loadMore: retrySearchOrPage,
                     retryPage: retrySearchOrPage,
                     reload: { Task { await load(force: true) } }
@@ -284,7 +348,7 @@ struct PlaylistDetailView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .task(id: searchRequest) {
-            guard isSearching, sessionStore.accessToken != nil else { return }
+            guard displayPolicy.requiresAllPages, sessionStore.accessToken != nil else { return }
             await model.loadAllForSearch(operation: trackPage)
         }
     }
@@ -421,7 +485,10 @@ struct PlaylistDetailView: View {
     }
 
     private var currentSource: QueueSource {
-        .playlist(title: playlist.title)
+        let title = trackSortOrder == .library
+            ? playlist.title
+            : L10n.format("collection.sort.queue", playlist.title, displayPolicy.sortTitle)
+        return .playlist(title: title)
     }
 
     private var listenAction: QueueSourcePlaybackAction {
@@ -444,18 +511,21 @@ struct PlaylistDetailView: View {
     }
 
     private func playPlaylist() {
-        guard let first = model.tracks.first else { return }
+        let tracks = visibleTracks
+        guard let first = tracks.first else { return }
         environment.player.play(
             first,
-            in: model.tracks,
-            source: currentSource
+            in: tracks,
+            source: currentSource,
+            allowsContinuation: displayPolicy.allowsContinuation
         )
     }
 
     private func shufflePlaylist() {
         environment.player.playShuffled(
-            in: model.tracks,
-            source: .playlist(title: playlist.title)
+            in: visibleTracks,
+            source: currentSource,
+            allowsContinuation: displayPolicy.allowsContinuation
         )
     }
 

@@ -39,6 +39,57 @@ struct LocalAudioEntry: Codable, Identifiable, Sendable {
     }
 }
 
+/// A draft changes presentation metadata only. Imported files, identities and
+/// artwork stay untouched; there is no remote or media-container mutation.
+struct LocalAudioMetadataDraft: Equatable, Sendable {
+    static let maximumLength = 500
+    private static let maximumUTF8Bytes = 4_000
+
+    var title: String
+    var artist: String
+    var album: String
+
+    init(title: String, artist: String, album: String = "") {
+        self.title = title
+        self.artist = artist
+        self.album = album
+    }
+
+    init(entry: LocalAudioEntry) {
+        self.init(title: entry.title, artist: entry.artist, album: entry.album ?? "")
+    }
+
+    func validated() throws -> LocalAudioMetadataDraft {
+        let trim = CharacterSet.whitespacesAndNewlines
+        let cleaned = LocalAudioMetadataDraft(
+            title: title.trimmingCharacters(in: trim),
+            artist: artist.trimmingCharacters(in: trim),
+            album: album.trimmingCharacters(in: trim)
+        )
+        guard !cleaned.title.isEmpty, !cleaned.artist.isEmpty else {
+            throw LocalAudioMetadataError.requiredFields
+        }
+        guard [cleaned.title, cleaned.artist, cleaned.album].allSatisfy({
+            $0.count <= Self.maximumLength && $0.utf8.count <= Self.maximumUTF8Bytes
+        }) else {
+            throw LocalAudioMetadataError.tooLong
+        }
+        return cleaned
+    }
+}
+
+enum LocalAudioMetadataError: LocalizedError, Equatable {
+    case requiredFields, tooLong, unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .requiredFields: L10n.text("local_audio.metadata.required")
+        case .tooLong: L10n.format("local_audio.metadata.too_long", LocalAudioMetadataDraft.maximumLength)
+        case .unavailable: L10n.text("local_audio.metadata.unavailable")
+        }
+    }
+}
+
 enum LocalAudioImportPolicy {
     static let maximumBytes = 150_000_000
     static let extensions: Set<String> = ["mp3", "m4a", "aac", "wav", "flac"]
@@ -82,6 +133,39 @@ final class LocalAudioLibrary {
     }
 
     var tracks: [Track] { entries.map { $0.track(in: directory) } }
+
+    func matchingEntries(_ query: String) -> [LocalAudioEntry] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !search.isEmpty else { return entries }
+        return entries.filter { entry in
+            [entry.title, entry.artist, entry.album ?? ""].contains {
+                $0.localizedStandardContains(search)
+            }
+        }
+    }
+
+    /// Commit the latest manifest, not the snapshot held by an editor. The
+    /// existing entry's ID, path, digest, artwork and import date are preserved.
+    /// A failed atomic write cannot publish changed metadata in memory.
+    func updateMetadata(id: UUID, draft: LocalAudioMetadataDraft) throws {
+        if let storageFailure { throw storageFailure }
+        let values = try draft.validated()
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              localURL(for: entries[index].track(in: directory)) != nil else {
+            throw LocalAudioMetadataError.unavailable
+        }
+        let current = entries[index]
+        let album = values.album.isEmpty ? nil : values.album
+        guard values.title != current.title || values.artist != current.artist || album != current.album else { return }
+        try Task.checkCancellation()
+        var updated = entries
+        updated[index] = LocalAudioEntry(id: current.id, filename: current.filename,
+            title: values.title, artist: values.artist, album: album,
+            duration: current.duration, digest: current.digest, hasArtwork: current.hasArtwork,
+            importedAt: current.importedAt)
+        try persist(updated)
+        entries = updated
+    }
 
     func localURL(for track: Track) -> URL? {
         guard let id = track.localFileID, let entry = entries.first(where: { $0.id == id }),

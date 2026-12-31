@@ -30,6 +30,10 @@ struct LibraryView: View {
     @State private var trackSearchQuery = ""
     @State private var trackSortOrder: LibraryTrackSortOrder = .library
     @State private var downloadedOnly = false
+    @State private var trackSelection = LibraryTrackSelection()
+    @State private var selectionQueueMessage: String?
+    @State private var pendingTrackDownload: PendingTrackDownload?
+    @State private var showsSelectedDownloadJob = false
     @State private var section: LibrarySection
     @AppStorage("library.collectionGrid") private var collectionGrid = true
 
@@ -58,6 +62,11 @@ struct LibraryView: View {
     /// keep the content from expanding this measurement on narrow phones.
     @State private var containerWidth: CGFloat = 390
 
+    private struct PendingTrackDownload {
+        let context: LibraryTrackSelectionContext
+        let ids: [String]
+    }
+
     init(section: LibrarySection = .all, playlistModel: PlaylistLibraryViewModel? = nil) {
         _section = State(initialValue: section)
         _playlists = State(initialValue: playlistModel ?? PlaylistLibraryViewModel())
@@ -66,6 +75,10 @@ struct LibraryView: View {
     var body: some View {
         ScrollViewReader { proxy in
             let shelfWidth = containerWidth
+            // One projection feeds row identity, the selected count and all
+            // actions; observing player progress is unnecessary.
+            let visible = searchesTracks ? filteredTracks : []
+            let selecting = isSelectingTracks
             ScrollView {
                 // Section gaps are per-section padding rather than stack
                 // spacing: the track rows share this stack (a nested lazy
@@ -75,8 +88,8 @@ struct LibraryView: View {
                     libraryFilters
                         .librarySectionSpacing()
                     if section == .all {
-                        pinnedCollectionsSection
-                        listenLaterSection
+                        pinnedCollectionsSection.disabled(selecting)
+                        listenLaterSection.disabled(selecting)
                     }
                     // Storage is an overview action. Collection filters and
                     // search should open directly on their matching content.
@@ -96,11 +109,6 @@ struct LibraryView: View {
                         collectionResults(width: shelfWidth)
                     }
 
-                    // Filtered once per pass: while searching, every reference
-                    // below used to re-filter the whole library (and once per
-                    // visible row for the divider test).
-                    let visible = searchesTracks ? filteredTracks : []
-
                     if section == .all {
                         if playlists.isLoading && playlists.playlists.isEmpty {
                             playlistSkeleton(width: shelfWidth)
@@ -108,10 +116,12 @@ struct LibraryView: View {
                         } else if !playlists.playlists.isEmpty,
                                   !shelfPlaylists.isEmpty {
                             playlistShelf(width: shelfWidth)
+                                .disabled(selecting)
                                 .librarySectionSpacing()
                         }
                         if !likedAlbumsStore.albums.isEmpty {
                             albumShelf(width: shelfWidth)
+                                .disabled(selecting)
                                 .librarySectionSpacing()
                         }
 
@@ -125,15 +135,13 @@ struct LibraryView: View {
                             Text("\(trackDisplayPolicy.requiresAllPages ? visible.count : tracks.totalCount)")
                                 .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            shuffleLibraryButton(isEmpty: visible.isEmpty)
+                            if !selecting {
+                                shuffleLibraryButton(isEmpty: visible.isEmpty)
+                            }
                         }
                         .padding(.bottom, LibraryShelfMetrics.headerSpacing)
 
-                        LibraryTrackOptionsBar(
-                            sortOrder: $trackSortOrder,
-                            downloadedOnly: $downloadedOnly,
-                            showsOfflineFilter: OfflineDownloadsFeature.showsControls
-                        )
+                        libraryTrackSelectionOptions(visible: visible)
                         if isLibraryDisplayIncomplete && !tracks.tracks.isEmpty {
                             Text(L10n.format("library.track_scope.partial", tracks.tracks.count, tracks.totalCount))
                                 .font(.footnote)
@@ -184,7 +192,11 @@ struct LibraryView: View {
                                 Array(visible.enumerated()),
                                 id: \.element.id
                             ) { index, track in
-                                libraryRow(track)
+                                libraryRow(
+                                    track,
+                                    selecting: selecting,
+                                    selected: selecting && trackSelection.selectedIDs.contains(track.id)
+                                )
                                     .onAppear {
                                         loadMoreIfNeeded(after: track)
                                     }
@@ -240,14 +252,22 @@ struct LibraryView: View {
                 .padding(.top, LibraryShelfMetrics.contentTopPadding)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !removedTracks.isEmpty {
-                    UndoBanner(
-                        message: removedTracks.count > 1
-                            ? "\(L10n.text("library.removed_toast")) · \(removedTracks.count)"
-                            : L10n.text("library.removed_toast"),
-                        actionTitle: L10n.text("action.undo"),
-                        onUndo: undoRemoval
-                    )
+                VStack(spacing: 0) {
+                    if selecting {
+                        libraryTrackSelectionBar(visible: visible)
+                            .padding(.horizontal, PremiumLayout.screenPadding)
+                            .padding(.top, 8)
+                            .background(.regularMaterial)
+                    }
+                    if !removedTracks.isEmpty {
+                        UndoBanner(
+                            message: removedTracks.count > 1
+                                ? "\(L10n.text("library.removed_toast")) · \(removedTracks.count)"
+                                : L10n.text("library.removed_toast"),
+                            actionTitle: L10n.text("action.undo"),
+                            onUndo: undoRemoval
+                        )
+                    }
                 }
             }
             .softBottomScrollEdge()
@@ -262,6 +282,9 @@ struct LibraryView: View {
             .onChange(of: scrollCoordinator.request) { _, request in
                 guard request?.destination == .library else { return }
                 proxy.scrollTo(MainTabScrollDestination.library, anchor: .top)
+            }
+            .onChange(of: selecting ? visible.map(\.id) : []) { _, ids in
+                trackSelection.retainVisible(ids, in: selectionContext)
             }
         }
         .background(ThemeBackground())
@@ -394,6 +417,40 @@ struct LibraryView: View {
         } message: {
             Text(playbackErrorMessage ?? "")
         }
+        .alert(
+            L10n.text("library.track_selection.actions"),
+            isPresented: Binding(
+                get: { selectionQueueMessage != nil },
+                set: { if !$0 { selectionQueueMessage = nil } }
+            )
+        ) {
+            Button(L10n.text("action.ok"), role: .cancel) {}
+        } message: {
+            Text(selectionQueueMessage ?? "")
+        }
+        .confirmationDialog(
+            L10n.text("features.download.selection.title"),
+            isPresented: Binding(
+                get: { pendingTrackDownload != nil },
+                set: { if !$0 { pendingTrackDownload = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingTrackDownload
+        ) { request in
+            Button(L10n.text("features.download.selection.prepare")) {
+                confirmSelectedDownload(request)
+            }
+        } message: { request in
+            Text(L10n.format("features.download.selection.confirm", request.ids.count))
+        }
+        .navigationDestination(isPresented: $showsSelectedDownloadJob) {
+            LibraryDownloadView()
+        }
+        .onChange(of: selectionContext) { _, context in
+            trackSelection.dismissIfChanged(to: context)
+            selectionQueueMessage = nil
+            pendingTrackDownload = nil
+        }
         .task(id: sessionStore.accessToken) {
             await load(force: true)
         }
@@ -408,6 +465,9 @@ struct LibraryView: View {
         }
         .refreshable { await load(force: true) }
         .onDisappear {
+            trackSelection.end()
+            selectionQueueMessage = nil
+            pendingTrackDownload = nil
             shelfPlaybackTask?.cancel()
             paginationTask?.cancel()
             playlistPaginationTask?.cancel()
@@ -772,6 +832,7 @@ struct LibraryView: View {
     }
 
     private func shuffleLibrary() {
+        guard !isSelectingTracks else { return }
         let queue = filteredTracks
         guard !queue.isEmpty else { return }
         let continuation = libraryContinuation(after: queue)
@@ -796,6 +857,154 @@ struct LibraryView: View {
             sortOrder: trackSortOrder,
             downloadedOnly: OfflineDownloadsFeature.showsControls && downloadedOnly
         )
+    }
+
+    private var selectionContext: LibraryTrackSelectionContext {
+        LibraryTrackSelectionContext(
+            accountRevision: sessionStore.accountRevision,
+            section: section.rawValue,
+            display: trackDisplayPolicy,
+            sharingSession: environment.isShareSessionActive
+        )
+    }
+
+    private var isSelectingTracks: Bool {
+        searchesTracks && trackSelection.isActive(in: selectionContext)
+    }
+
+    @ViewBuilder
+    private func libraryTrackSelectionOptions(visible: [Track]) -> some View {
+        let options = LibraryTrackOptionsBar(
+            sortOrder: $trackSortOrder,
+            downloadedOnly: $downloadedOnly,
+            showsOfflineFilter: OfflineDownloadsFeature.showsControls
+        )
+        if isSelectingTracks {
+            options
+            Text(L10n.text("library.track_selection.select_shown_hint"))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 8)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 8) {
+                    options
+                    Spacer(minLength: 4)
+                    beginSelectionButton(available: !visible.isEmpty)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 4) {
+                    options
+                    beginSelectionButton(available: !visible.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func libraryTrackSelectionBar(visible: [Track]) -> some View {
+        let context = selectionContext
+        let selectedCount = trackSelection.selectedTracks(visible: visible, in: context).count
+        return LibraryTrackSelectionBar(
+            selectedCount: selectedCount,
+            allVisibleSelected: !visible.isEmpty && visible.allSatisfy { trackSelection.selectedIDs.contains($0.id) },
+            hasVisibleTracks: !visible.isEmpty,
+            onSelectAll: {
+                guard context == selectionContext else { return }
+                trackSelection.selectAll(visible: filteredTracks, in: context)
+            },
+            onClear: { trackSelection.clear(in: context) },
+            onDone: { trackSelection.end() },
+            onPlayNext: { queueSelectedTracks(playNext: true, context: context) },
+            onAppend: { queueSelectedTracks(playNext: false, context: context) },
+            onDownload: OfflineDownloadsFeature.showsControls && !environment.isShareSessionActive
+                ? { requestSelectedDownload(context: context) } : nil
+        )
+    }
+
+    private func beginSelectionButton(available: Bool) -> some View {
+        Button {
+            guard sessionStore.accessToken != nil, searchesTracks, !filteredTracks.isEmpty else { return }
+            Haptics.selection()
+            trackSelection.begin(in: selectionContext)
+        } label: {
+            Label(L10n.text("select"), systemImage: "checkmark.circle")
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        .disabled(!available || sessionStore.accessToken == nil)
+        .accessibilityHint(L10n.text("library.track_selection.enter_hint"))
+    }
+
+    private func queueSelectedTracks(playNext: Bool, context: LibraryTrackSelectionContext) {
+        guard context == selectionContext else { return }
+        guard sessionStore.accessToken != nil else {
+            trackSelection.end()
+            return
+        }
+        let selected = trackSelection.selectedTracks(visible: filteredTracks, in: context)
+        guard !selected.isEmpty else { return }
+        let player = environment.player
+        // Both existing single-item queue APIs start playback when no
+        // current track exists. A batch editor must not do that.
+        guard player.currentTrack != nil else {
+            selectionQueueMessage = L10n.text("library.track_selection.start_first")
+            return
+        }
+        let accepted: Int
+        if playNext {
+            accepted = player.enqueueCollectionNext(selected)
+        } else {
+            let previousCount = player.queue.count
+            player.appendToQueue(selected)
+            accepted = max(player.queue.count - previousCount, 0)
+        }
+        selectionQueueMessage = L10n.format(
+            playNext ? "library.track_selection.next_result" : "library.track_selection.append_result",
+            accepted, selected.count
+        )
+        if accepted > 0 {
+            Haptics.success()
+            trackSelection.end()
+        }
+    }
+
+    private func selectedRemoteTracks(context: LibraryTrackSelectionContext) -> [Track] {
+        trackSelection.selectedTracks(visible: filteredTracks, in: context).filter {
+            !$0.isLocal && $0.trackID > 0 && $0.ownerID != 0
+        }
+    }
+
+    private func requestSelectedDownload(context: LibraryTrackSelectionContext) {
+        guard context == selectionContext, OfflineDownloadsFeature.isEnabled,
+              !environment.isShareSessionActive, sessionStore.accessToken != nil,
+              sessionStore.resolvedOfflineAccountID != nil else { return }
+        let tracks = selectedRemoteTracks(context: context)
+        guard !tracks.isEmpty else { return }
+        pendingTrackDownload = PendingTrackDownload(context: context, ids: tracks.map(\.id))
+    }
+
+    private func confirmSelectedDownload(_ request: PendingTrackDownload) {
+        pendingTrackDownload = nil
+        // The confirmation belongs to the exact account and visible selected
+        // IDs. A refresh/scope change before accepting must not add anything.
+        guard request.context == selectionContext,
+              OfflineDownloadsFeature.isEnabled, !environment.isShareSessionActive,
+              sessionStore.accessToken != nil,
+              let accountID = sessionStore.resolvedOfflineAccountID else { return }
+        let selected = selectedRemoteTracks(context: request.context)
+        guard selected.map(\.id) == request.ids else {
+            selectionQueueMessage = L10n.text("features.download.selection.changed")
+            return
+        }
+        do {
+            try environment.libraryDownloadJob.prepareSelection(selected, accountID: accountID)
+            trackSelection.end()
+            // Preparation only; the management screen has its own explicit
+            // Start button and a Wi-Fi-only constrained-network guard.
+            showsSelectedDownloadJob = true
+        } catch {
+            selectionQueueMessage = error.localizedDescription
+        }
     }
 
     private var hasPendingLibraryPages: Bool {
@@ -1297,13 +1506,19 @@ struct LibraryView: View {
         )
     }
 
-    private func libraryRow(_ track: Track) -> some View {
+    private func libraryRow(_ track: Track, selecting: Bool, selected: Bool) -> some View {
         // Photo-1 composition: art | title+artist | heart | duration | … 
         // Title column must flex; trailing cluster stays fixed so rows align.
         HStack(spacing: 12) {
             Button {
                 Haptics.selection()
-                performLibraryTrackPrimaryAction(track)
+                // If selection ended or started between render and tap, do
+                // not turn a selection gesture into playback.
+                if selecting {
+                    trackSelection.toggle(track.id, visible: filteredTracks, in: selectionContext)
+                } else if !isSelectingTracks {
+                    performLibraryTrackPrimaryAction(track)
+                }
             } label: {
                 HStack(spacing: 12) {
                     AsyncArtwork(url: track.artworkURL, size: 48)
@@ -1333,22 +1548,29 @@ struct LibraryView: View {
                     .layoutPriority(1)
 
                     HStack(spacing: 8) {
-                        LikedTrackBadge(track: track)
-                        if !dynamicTypeSize.isAccessibilitySize {
-                            Text(track.duration.formattedDuration)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 36, alignment: .trailing)
-                        }
-                        if isCurrent(track) {
-                            Image(
-                                systemName: highlight.isPlaying
-                                    ? "pause.fill"
-                                    : "play.fill"
-                            )
+                        if selecting {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(selected ? settings.accent : Color.secondary)
+                                .frame(width: 26)
+                        } else {
+                            LikedTrackBadge(track: track)
+                            if !dynamicTypeSize.isAccessibilitySize {
+                                Text(track.duration.formattedDuration)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 36, alignment: .trailing)
+                            }
+                            if isCurrent(track) {
+                                Image(
+                                    systemName: highlight.isPlaying
+                                        ? "pause.fill"
+                                        : "play.fill"
+                                )
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(currentTrackColor)
                                 .frame(width: 14, alignment: .center)
+                            }
                         }
                     }
                     .fixedSize(horizontal: true, vertical: false)
@@ -1358,65 +1580,78 @@ struct LibraryView: View {
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(libraryRowAccessibilityLabel(track))
-            .accessibilityHint(libraryRowAccessibilityHint(track))
+            .accessibilityHint(
+                selecting ? L10n.text(selected ? "library.track_selection.deselect_hint" : "library.track_selection.select_hint")
+                    : libraryRowAccessibilityHint(track)
+            )
+            .accessibilityAddTraits(selected && selecting ? .isSelected : [])
 
-            Menu {
-                Button {
-                    environment.player.playNext(track)
-                } label: {
-                    Label(L10n.text("play_next"), systemImage: "text.badge.plus")
-                }
-                Button {
-                    Haptics.open()
-                    sharingTrack = track
-                } label: {
-                    Label(L10n.text("share_audio_file"),
-                        systemImage: "square.and.arrow.up"
-                    )
-                }
-                if OfflineDownloadsFeature.showsControls {
-                    Button(
-                        role: offlineStore.contains(track) ? .destructive : nil
-                    ) {
-                        toggleOffline(track)
-                    } label: {
-                        Label(
-                            offlineStore.contains(track)
-                                ? "remove_download"
-                                : "download",
-                            systemImage: offlineStore.contains(track)
-                                ? "trash"
-                                : "arrow.down.circle"
-                        )
-                    }
-                    .disabled(
-                        offlineStore.downloadingTrackIDs.contains(track.id)
-                    )
-                }
-                Button(role: .destructive) {
-                    guard let token = sessionStore.accessToken else { return }
-                    Task {
-                        if await tracks.remove(
-                            track,
-                            accessToken: token
-                        ) {
-                            libraryStore.markRemoved(track)
-                            offerUndo(for: track)
-                        }
-                    }
-                } label: {
-                    Label(L10n.text("action.delete"), systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+            if !selecting {
+                libraryRowMenu(track)
             }
-            .accessibilityLabel(L10n.text("more"))
         }
         .padding(.vertical, 6)
+    }
+
+    private func libraryRowMenu(_ track: Track) -> some View {
+        Menu {
+            Button {
+                guard !isSelectingTracks else { return }
+                environment.player.playNext(track)
+            } label: {
+                Label(L10n.text("play_next"), systemImage: "text.badge.plus")
+            }
+            Button {
+                guard !isSelectingTracks else { return }
+                Haptics.open()
+                sharingTrack = track
+            } label: {
+                Label(L10n.text("share_audio_file"),
+                    systemImage: "square.and.arrow.up"
+                )
+            }
+            if OfflineDownloadsFeature.showsControls {
+                Button(
+                    role: offlineStore.contains(track) ? .destructive : nil
+                ) {
+                    guard !isSelectingTracks else { return }
+                    toggleOffline(track)
+                } label: {
+                    Label(
+                        offlineStore.contains(track)
+                            ? "remove_download"
+                            : "download",
+                        systemImage: offlineStore.contains(track)
+                            ? "trash"
+                            : "arrow.down.circle"
+                    )
+                }
+                .disabled(
+                    offlineStore.downloadingTrackIDs.contains(track.id)
+                )
+            }
+            Button(role: .destructive) {
+                guard !isSelectingTracks, let token = sessionStore.accessToken else { return }
+                Task {
+                    if await tracks.remove(
+                        track,
+                        accessToken: token
+                    ) {
+                        libraryStore.markRemoved(track)
+                        offerUndo(for: track)
+                    }
+                }
+            } label: {
+                Label(L10n.text("action.delete"), systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L10n.text("more"))
     }
 
     private func offerUndo(for track: Track) {

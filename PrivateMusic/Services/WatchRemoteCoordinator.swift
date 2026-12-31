@@ -35,6 +35,7 @@ final class WatchRemoteCoordinator: NSObject {
             _ = player.isPlaying
             _ = player.duration
             _ = player.isBuffering
+            _ = player.playbackTimelineRate
             _ = player.queueSource
             self.markNeedsPush()
         }
@@ -103,6 +104,7 @@ final class WatchRemoteCoordinator: NSObject {
             isBuffering: player.isBuffering,
             elapsed: player.elapsedTime,
             duration: player.duration > 0 ? player.duration : track.duration,
+            playbackRate: player.isPlaying ? Double(player.playbackTimelineRate) : 0,
             snapshotDate: Date(),
             isLiked: isLiked(track),
             isMixQueue: mixQueue,

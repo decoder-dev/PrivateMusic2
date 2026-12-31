@@ -24,7 +24,7 @@ enum CollectionDetailSearchPolicy {
 }
 
 struct CollectionDetailSearchRequest: Equatable {
-    let query: String
+    let display: CollectionDetailDisplayPolicy
     let revision: Int
     let retry: Int
 }

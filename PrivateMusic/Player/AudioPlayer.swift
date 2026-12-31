@@ -165,6 +165,9 @@ final class AudioPlayer {
     @ObservationIgnored
     private(set) var elapsedTime: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
+    /// Actual advancing media rate (zero while paused or waiting), published
+    /// alongside playback metadata for Watch interpolation.
+    private(set) var playbackTimelineRate: Float = 0
     /// Shuffle mode of the queue that is playing right now.
     private(set) var shuffleEnabled: Bool
     private(set) var repeatMode: RepeatMode
@@ -205,6 +208,8 @@ final class AudioPlayer {
     #if DEBUG
     /// Read-only engine identity for native regression tests.
     var currentPlaybackItemForDiagnostics: AVPlayerItem? { player.currentItem }
+    var currentPlaybackRateForDiagnostics: Float { player.rate }
+    var defaultPlaybackRateForDiagnostics: Float { player.defaultRate }
     var hasSpeculativeWorkForDiagnostics: Bool {
         preloadedPlayback != nil || preloadAssetTask != nil
             || preloadStreamRefreshTask != nil || artworkPrefetchTask != nil
@@ -219,6 +224,9 @@ final class AudioPlayer {
     @ObservationIgnored var remoteSetLiked:
         (@MainActor (Track, Bool) async -> Bool)?
     private let equalizer = EqualizerDSP()
+    /// Established output identity, not a claim that the current item supports
+    /// an audio tap or that the negotiated PCM format is stereo.
+    private(set) var crossfeedRouteAvailable = false
     private let historyStore: ListeningHistoryStore
     @ObservationIgnored
     private let settings: AppSettings
@@ -228,6 +236,7 @@ final class AudioPlayer {
     private let registrations = PlaybackRegistrations()
     private let defaults: UserDefaults
     private var settingsObservation: ObservationLoop.Token?
+    private var playbackSpeedObservation: ObservationLoop.Token?
     private var equalizerApplyTask: Task<Void, Never>?
     private var sleepTask: Task<Void, Never>?
     private var streamUserAgent: String?
@@ -283,7 +292,9 @@ final class AudioPlayer {
     private var pauseAtMinimumVolume = true
     private var advanceOnPlaybackError = true
     private var preferHighQuality = true
-    private var crossfadeEnabled = true
+    private var crossfadeEnabled: Bool {
+        PlaybackSpeedPolicy.allowsCrossfade(userEnabled: settings.crossfadeEnabled, speed: settings.playbackSpeed)
+    }
     /// After a progressive MP3 upgrade fails, replay the original HLS URL once.
     private var playbackURLStrategy: PlaybackURLStrategy = .automatic
     private var playbackURLStrategyTrackID: String?
@@ -298,6 +309,8 @@ final class AudioPlayer {
     private var incomingPlayer: AVPlayer?
     private var crossfadeTask: Task<Void, Never>?
     private var isCrossfading = false
+    private var outgoingCompletedDuringCrossfade = false
+    private var pendingSoftPauseCompletionTrackID: String?
     private var incomingPreparedTrackID: String?
     /// Optional filter applied to mix queue fills (local dislike memory).
     private var mixTrackFilter: (([Track]) -> [Track])?
@@ -437,6 +450,15 @@ final class AudioPlayer {
         )
     }
 
+    /// Only expose an in-use local asset to the private format reader. Remote
+    /// streaming URLs and identifiers never reach the technical details UI.
+    func localPlaybackFileURL(for trackID: String) -> URL? {
+        guard currentTrack?.id == trackID, loadedTrackID == trackID,
+              let item = player.currentItem, item.status == .readyToPlay,
+              let asset = item.asset as? AVURLAsset, asset.url.isFileURL else { return nil }
+        return asset.url
+    }
+
     func presentPlayer() {
         guard !isPlayerPresented else { return }
         isPlayerPresented = true
@@ -496,7 +518,6 @@ final class AudioPlayer {
         // unity so the system volume slider is the only attenuation.
         advanceOnPlaybackError = settings.advanceOnPlaybackError
         preferHighQuality = settings.preferHighQuality
-        crossfadeEnabled = settings.crossfadeEnabled
         let initialShuffle = PlaybackShufflePreference.resolve(
             defaults: defaults
         )
@@ -511,6 +532,7 @@ final class AudioPlayer {
         configureRemoteCommands()
         observePlayer()
         observeSettings()
+        observePlaybackSpeed()
         restorePlayback()
     }
 
@@ -824,6 +846,43 @@ final class AudioPlayer {
         scheduleNeighborPreloads()
     }
 
+    /// Batch play-next is one edit, not a series of single-track actions
+    /// that reverse the order or start playback when no queue exists.
+    @discardableResult
+    func enqueueCollectionNext(_ tracks: [Track]) -> Int {
+        guard let currentIndex, queue.indices.contains(currentIndex),
+              let currentTrack else { return 0 }
+        let eligible = mixTrackFilter?(tracks) ?? tracks
+        let plan = CollectionSelectionQueuePolicy.planNext(
+            queue: queue,
+            currentIndex: currentIndex,
+            selected: eligible,
+            upcomingLimit: LibraryQueuePolicy.upcomingLimit(for: queueSource)
+        )
+        guard !plan.promoted.isEmpty else { return 0 }
+        let changesOrder = plan.queue.map(\.id) != queue.map(\.id)
+        let shouldAdvance = changesOrder && cancelCrossfadePreservingCompletion()
+        queueUndoID = nil
+        cancelContinuation()
+        cancelMixRadioRefill()
+        if plan.queue != queue { queue = plan.queue }
+        sourceOrderedQueue = shuffleEnabled
+            ? CollectionSelectionQueuePolicy.restoringSourceOrder(
+                liveQueue: queue,
+                sourceOrder: sourceOrderedQueue,
+                currentID: currentTrack.id,
+                promoted: plan.promoted
+            )
+            : queue
+        pinnedPlayNextIDs.formUnion(plan.promoted.map(\.id))
+        prunePinnedPlayNextIDs()
+        persistPlayback()
+        publishNowPlayingQueue()
+        if shouldAdvance { advanceAfterCompletion() }
+        else { scheduleNeighborPreloads() }
+        return plan.promoted.count
+    }
+
     /// Appends `track` at the end of the queue (Play Last). Starts playback
     /// when nothing is queued yet.
     func playLast(_ track: Track) {
@@ -1067,23 +1126,44 @@ final class AudioPlayer {
     }
 
     func scheduleSleepTimer(_ mode: SleepTimerMode) {
-        sleepTask?.cancel()
-        sleepTask = nil
-        sleepTimerMode = mode
         switch mode {
         case let .afterMinutes(minutes):
-            let seconds = max(minutes, 1) * 60
-            sleepTimerEndDate = Date().addingTimeInterval(
-                TimeInterval(seconds)
-            )
-            sleepTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(seconds))
-                guard !Task.isCancelled else { return }
-                self?.pause()
-                self?.clearSleepTimerState()
-            }
+            let now = Date()
+            startSleepCountdown(deadline: SleepTimerDeadlinePolicy.deadline(afterMinutes: minutes, now: now), now: now)
         case .endOfTrack, .endOfQueue:
+            sleepTask?.cancel()
+            sleepTask = nil
+            sleepTimerMode = mode
             sleepTimerEndDate = nil
+            if mode == .endOfTrack || shouldStopForEndOfQueueTimer {
+                if cancelCrossfadePreservingCompletion() { advanceAfterCompletion() }
+            }
+        }
+    }
+
+    /// Add to the remaining time without changing an end-of-track/queue stop.
+    @discardableResult
+    func extendSleepTimer(byMinutes minutes: Int) -> Bool {
+        guard case .afterMinutes = sleepTimerMode else { return false }
+        let now = Date()
+        guard let deadline = SleepTimerDeadlinePolicy.extendedDeadline(
+            current: sleepTimerEndDate, now: now, addingMinutes: minutes
+        ) else { return false }
+        startSleepCountdown(deadline: deadline, now: now)
+        return true
+    }
+
+    private func startSleepCountdown(deadline: Date, now: Date) {
+        sleepTask?.cancel()
+        let seconds = deadline.timeIntervalSince(now)
+        sleepTimerEndDate = deadline
+        sleepTimerMode = .afterMinutes(SleepTimerDeadlinePolicy.displayMinutes(seconds: seconds))
+        sleepTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.sleepTimerEndDate == deadline else { return }
+            self.pause()
+            self.clearSleepTimerState()
         }
     }
 
@@ -1145,6 +1225,14 @@ final class AudioPlayer {
         }
         resumeAfterRouteTransfer = false
         routeDisconnectPending = false
+        if let pendingID = pendingSoftPauseCompletionTrackID, pendingID == currentTrack?.id {
+            guard activateAudioSession() else { return }
+            updateOutputToneProfile(reloadIfNeeded: false)
+            pendingSoftPauseCompletionTrackID = nil
+            advanceAfterCompletion()
+            return
+        }
+        pendingSoftPauseCompletionTrackID = nil
         switch PlaybackResumePolicy.action(
             requiresStreamRefresh: requiresStreamRefresh,
             hasPlayableStream: currentTrack.map { track in
@@ -1170,13 +1258,30 @@ final class AudioPlayer {
         case .playExisting:
             break
         }
-        if duration > 0, elapsedTime >= duration - 0.25 {
-            seek(to: 0)
-        }
         guard activateAudioSession() else { return }
         pausedForMinimumVolume = false
         pausedForAppVolumeZero = false
+        let shouldRestart = duration > 0 && elapsedTime >= duration - 0.25
+        // The disconnect gate prevented a paused route-loss reload. Before
+        // an explicit/gate-approved resume, reconcile the actual audio mix
+        // against the newly settled route and power requirements.
+        updateOutputToneProfile(reloadIfNeeded: false)
+        if let item = player.currentItem, let url = (item.asset as? AVURLAsset)?.url {
+            let needsTap = shouldAttachAudioProcessing(url: url, isOffline: loadedOfflineTrackID == currentTrack?.id)
+            let hasTap = itemHasProcessingTap(item)
+            if hasTap && !needsTap {
+                // Clearing a tap on an existing AVPlayerItem can permanently
+                // mute it; replace at the same position before resuming.
+                loadCurrent(autoplay: true, startAt: shouldRestart ? 0 : elapsedTime, automatic: true)
+                return
+            }
+            if needsTap && !hasTap && item.status == .readyToPlay {
+                attachAudioProcessing(to: item)
+            }
+        }
+        if shouldRestart { seek(to: 0) }
         player.volume = 1
+        configurePlaybackRate()
         player.play()
         isPlaying = true
         publishPlaybackState(force: true)
@@ -1228,6 +1333,15 @@ final class AudioPlayer {
     }
 
     private func pausePreservingIntent() {
+        // Both players must stop during a disconnect/interruption. If the
+        // outgoing item ended during overlap, remember the completion only
+        // while intent remains and consume it on the next approved resume.
+        let pendingID = CrossfadeQueueGuard.pendingCompletionOnSoftPause(
+            currentID: currentTrack?.id, previousPendingID: pendingSoftPauseCompletionTrackID,
+            outgoingEnded: outgoingCompletedDuringCrossfade, playbackIntended: playbackIntended
+        )
+        cancelCrossfade(clearPendingCompletion: false)
+        pendingSoftPauseCompletionTrackID = pendingID
         player.pause()
         isPlaying = false
         cancelPreloading()
@@ -1316,6 +1430,7 @@ final class AudioPlayer {
         let requestedAt = Date()
         let seekingPlayer = player
         let seekingItem = player.currentItem
+        let speedAtSeek = settings.playbackSpeed
         pendingSeekGeneration = seekingItem == nil ? nil : generation
         let trackID = currentTrack?.id ?? "-"
         AppLog.shared.info(
@@ -1339,7 +1454,13 @@ final class AudioPlayer {
                 )
                 if landed.isFinite {
                     self.updateElapsedTime(landed, forceProgressPublish: true)
-                    self.publishPlaybackState(force: true)
+                    // A seek can finish after a rate change. Reconcile only an
+                    // active engine; a concurrent pause still wins.
+                    if self.settings.playbackSpeed != speedAtSeek {
+                        self.applyPlaybackSpeedPreference(reconcileAfterSeek: true)
+                    } else {
+                        self.publishPlaybackState(force: true)
+                    }
                 }
             }
         }
@@ -1405,6 +1526,7 @@ final class AudioPlayer {
         requiresStreamRefresh = false
         didAttemptStreamRefresh = false
         restoredTrackIDs.removeAll()
+        playbackTimelineRate = 0
         nowPlaying.clear()
         lastNowPlayingSecond = -1
         lastPersistedQueueSignature = ""
@@ -1523,10 +1645,12 @@ final class AudioPlayer {
             )
             isPlaying = false
             isBuffering = false
+            playbackTimelineRate = 0
             nowPlaying.update(
                 track: track,
                 elapsedTime: 0,
                 rate: 0,
+                defaultRate: Float(settings.playbackSpeed),
                 queueCount: queue.count,
                 queueIndex: currentIndex ?? 0, duration: duration, intendsPlayback: isPlaying
             )
@@ -1540,6 +1664,7 @@ final class AudioPlayer {
         let isOffline = offlineURL != nil
         let item = takePreloadedPlayback(for: track, url: url)
             ?? makePlaybackItem(url: url, isOffline: isOffline)
+        configurePitch(for: item)
         let wantsAudioTap = shouldAttachAudioProcessing(
             url: url,
             isOffline: isOffline
@@ -1599,6 +1724,7 @@ final class AudioPlayer {
             }
         }
         player.replaceCurrentItem(with: item)
+        configurePlaybackRate()
         loadedTrackID = track.id
         loadedOfflineTrackID = isOffline ? track.id : nil
         updateElapsedTime(position, forceProgressPublish: true)
@@ -1617,10 +1743,12 @@ final class AudioPlayer {
             isPlaying = false
             isBuffering = false
         }
+        playbackTimelineRate = nowPlayingRate
         nowPlaying.update(
             track: track,
             elapsedTime: position,
             rate: nowPlayingRate,
+            defaultRate: Float(settings.playbackSpeed),
             queueCount: queue.count,
             queueIndex: currentIndex ?? 0, duration: duration, intendsPlayback: isPlaying
         )
@@ -2090,6 +2218,8 @@ final class AudioPlayer {
         center.nextTrackCommand.isEnabled = true
         center.previousTrackCommand.isEnabled = true
         center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackRateCommand.isEnabled = true
+        center.changePlaybackRateCommand.supportedPlaybackRates = PlaybackSpeedPolicy.rates.map { NSNumber(value: $0) }
 
         registrations.removeRemoteCommands()
         add(center.playCommand) { [weak self] _ in
@@ -2118,6 +2248,14 @@ final class AudioPlayer {
                 return .commandFailed
             }
             self?.enqueueRemoteCommand(.seek(event.positionTime))
+            return .success
+        }
+
+        add(center.changePlaybackRateCommand) { [weak self] event in
+            guard let event = event as? MPChangePlaybackRateCommandEvent else { return .commandFailed }
+            let rate = Double(event.playbackRate)
+            guard PlaybackSpeedPolicy.acceptsRemoteRate(rate) else { return .commandFailed }
+            Task { @MainActor [weak self] in self?.settings.playbackSpeed = rate }
             return .success
         }
 
@@ -2274,11 +2412,71 @@ final class AudioPlayer {
             }
         }
         player.automaticallyWaitsToMinimizeStalling = true
+        configurePlaybackRate()
         player.volume = 1
         player.allowsExternalPlayback = AudioProcessingRoutePolicy
             .allowsExternalPlayback(
                 requiresAudioTap: equalizer.requiresAudioTap
             )
+    }
+
+    private func configurePitch(for item: AVPlayerItem) {
+        let algorithm: AVAudioTimePitchAlgorithm
+        if settings.preservesPlaybackPitch {
+            algorithm = settings.playbackSpeed == PlaybackSpeedPolicy.normal ? .timeDomain : .spectral
+        } else {
+            algorithm = .varispeed
+        }
+        if item.audioTimePitchAlgorithm != algorithm { item.audioTimePitchAlgorithm = algorithm }
+    }
+
+    private func configurePlaybackRate() {
+        let rate = Float(settings.playbackSpeed)
+        if player.defaultRate != rate { player.defaultRate = rate }
+        if let item = player.currentItem { configurePitch(for: item) }
+    }
+
+    private func observePlaybackSpeed() {
+        playbackSpeedObservation = ObservationLoop.start(observing: { [weak self] in
+            guard let self else { return }
+            _ = self.settings.playbackSpeed
+            _ = self.settings.preservesPlaybackPitch
+            _ = self.settings.crossfadeEnabled
+        }, apply: { [weak self] in
+            self?.applyPlaybackSpeedPreference()
+        })
+    }
+
+    private func applyPlaybackSpeedPreference(reconcileAfterSeek: Bool = false) {
+        let previousDefault = player.defaultRate
+        let requestedRate = Float(settings.playbackSpeed)
+        let rateNeedsUpdate = previousDefault != requestedRate || (reconcileAfterSeek && player.rate != requestedRate)
+        let shouldChangeLiveRate = rateNeedsUpdate && PlaybackSpeedPolicy.canApplyLiveRate(
+            isPlaying: isPlaying,
+            playbackIntended: playbackIntended,
+            engineIsActive: player.timeControlStatus != .paused,
+            currentItemMatches: player.currentItem != nil && loadedTrackID == currentTrack?.id && currentTrack != nil,
+            isInterrupted: isAudioInterrupted,
+            automaticPlaybackAllowed: allowsAutomaticPlayback
+        )
+        configurePlaybackRate()
+        // Turning speed away from 1× (or crossfade off) must dismantle any
+        // pending/prepared fade; neither a paused track nor a route-gated
+        // track can be resumed by a preference change.
+        if !crossfadeEnabled, incomingPlayer != nil || isCrossfading {
+            if cancelCrossfadePreservingCompletion() {
+                advanceAfterCompletion()
+                return
+            }
+        }
+        if let item = incomingPlayer?.currentItem { configurePitch(for: item) }
+        if shouldChangeLiveRate {
+            // Avoid attributing a clock sample spanning two different speeds
+            // to the newer one when calculating real listening minutes.
+            lastListeningElapsedTime = nil
+            player.rate = requestedRate
+        }
+        if currentTrack != nil { publishPlaybackState(force: true) }
     }
 
     private func observeSettings() {
@@ -2291,11 +2489,12 @@ final class AudioPlayer {
             _ = self.settings.dynamicRangeCompression
             _ = self.settings.spatialAudioEnabled
             _ = self.settings.spatialAudioIntensity
+            _ = self.settings.headphoneCrossfeedEnabled
+            _ = self.settings.headphoneCrossfeedIntensity
             _ = self.settings.resumeOnBluetoothConnection
             _ = self.settings.pauseAtMinimumVolume
             _ = self.settings.advanceOnPlaybackError
             _ = self.settings.preferHighQuality
-            _ = self.settings.crossfadeEnabled
         }, apply: { [weak self] in
             guard let self else { return }
             let enabled = self.settings.equalizerEnabled
@@ -2305,12 +2504,13 @@ final class AudioPlayer {
             let drc = self.settings.dynamicRangeCompression
             let spatialAudio = self.settings.spatialAudioEnabled
             let spatialIntensity = self.settings.spatialAudioIntensity
+            let crossfeed = self.settings.headphoneCrossfeedEnabled
+            let crossfeedIntensity = self.settings.headphoneCrossfeedIntensity
             self.resumeOnBluetoothConnection =
                 self.settings.resumeOnBluetoothConnection
             self.pauseAtMinimumVolume = self.settings.pauseAtMinimumVolume
             self.advanceOnPlaybackError = self.settings.advanceOnPlaybackError
             let highQuality = self.settings.preferHighQuality
-            self.crossfadeEnabled = self.settings.crossfadeEnabled
             self.handleOutputVolume(
                 AVAudioSession.sharedInstance().outputVolume
             )
@@ -2327,7 +2527,9 @@ final class AudioPlayer {
                     loudnessNorm: loudness,
                     dynamicRangeCompression: drc,
                     spatialAudio: spatialAudio,
-                    spatialIntensity: spatialIntensity
+                    spatialIntensity: spatialIntensity,
+                    crossfeed: crossfeed,
+                    crossfeedIntensity: crossfeedIntensity
                 )
                 let requiresEffectiveTap = self.effectiveRequiresAudioTap(
                     url: (self.player.currentItem?.asset as? AVURLAsset)?.url,
@@ -2335,10 +2537,11 @@ final class AudioPlayer {
                 )
                 self.player.allowsExternalPlayback = AudioProcessingRoutePolicy
                     .allowsExternalPlayback(
-                        requiresAudioTap: requiresEffectiveTap
+                        requiresAudioTap: requiresEffectiveTap || self.itemHasProcessingTap(self.player.currentItem)
                     )
-                if requiredTap != self.equalizer.requiresAudioTap,
-                   self.player.currentItem != nil {
+                if !self.routeDisconnectPending, !self.isAudioInterrupted,
+                   self.pendingSoftPauseCompletionTrackID == nil,
+                   requiredTap != self.equalizer.requiresAudioTap, self.player.currentItem != nil {
                     self.reloadCurrentItemForAudioProcessing()
                 }
                 if self.preferHighQuality != highQuality {
@@ -2363,10 +2566,10 @@ final class AudioPlayer {
                 error: nil
             )
             Task { @MainActor in
-                guard let self,
-                      !self.isCrossfading,
-                      let finishedItem = finished.item,
-                      finishedItem === self.player.currentItem else {
+                guard let self, let finishedItem = finished.item,
+                      finishedItem === self.player.currentItem else { return }
+                if self.isCrossfading {
+                    self.outgoingCompletedDuringCrossfade = true
                     return
                 }
                 self.advanceAfterCompletion()
@@ -2855,6 +3058,9 @@ final class AudioPlayer {
                 )
             )
             guard !Task.isCancelled else { return }
+            // Some devices settle without another route-change notification.
+            // Refresh the headphone effect gate even when we stay paused.
+            defer { updateOutputToneProfile(reloadIfNeeded: true) }
             let settledOutputs = AVAudioSession.sharedInstance()
                 .currentRoute.outputs.map(\.portType)
             // Nothing left to listen through: the pause stands and the
@@ -2896,15 +3102,19 @@ final class AudioPlayer {
     }
 
     private func handleRouteChange(_ notification: Notification) {
-        updateOutputToneProfile(reloadIfNeeded: true)
         guard let rawReason = notification.userInfo?[
             AVAudioSessionRouteChangeReasonKey
         ] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(
                 rawValue: rawReason
               ) else {
+            updateOutputToneProfile(reloadIfNeeded: false)
             return
         }
+        // Unlike the existing EQ/spatial preferences, headphone crossfeed
+        // changes tap eligibility on route changes. Reconfigure only after
+        // the disconnect gate has acted, never reload onto a lost route.
+        defer { updateOutputToneProfile(reloadIfNeeded: true) }
         let previousOutputs = (notification.userInfo?[
             AVAudioSessionRouteChangePreviousRouteKey
         ] as? AVAudioSessionRouteDescription)?.outputs.map(\.portType) ?? []
@@ -3135,12 +3345,13 @@ final class AudioPlayer {
     }
 
     private func updateOutputToneProfile(reloadIfNeeded: Bool) {
-        let profile = PlaybackOutputToneProfile.resolve(
-            outputs: AVAudioSession.sharedInstance().currentRoute.outputs
-                .map { (port: $0.portType, name: $0.portName) }
-        )
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { (port: $0.portType, name: $0.portName) }
+        let profile = PlaybackOutputToneProfile.resolve(outputs: outputs)
+        let allowed = !routeDisconnectPending && PlaybackOutputToneProfile.allowsHeadphoneCrossfeed(outputs: outputs)
+        if crossfeedRouteAvailable != allowed { crossfeedRouteAvailable = allowed }
         let requiredTap = equalizer.requiresAudioTap
-        equalizer.setOutputProfile(profile)
+        equalizer.setOutputProfile(profile, allowsHeadphoneCrossfeed: allowed)
         let requiresAudioTap = equalizer.requiresAudioTap
         let currentItem = player.currentItem
         player.allowsExternalPlayback = AudioProcessingRoutePolicy
@@ -3148,11 +3359,10 @@ final class AudioPlayer {
                 requiresAudioTap: effectiveRequiresAudioTap(
                     url: (currentItem?.asset as? AVURLAsset)?.url,
                     isOffline: loadedOfflineTrackID == currentTrack?.id
-                )
+                ) || itemHasProcessingTap(currentItem)
             )
-        guard reloadIfNeeded,
-              requiredTap != requiresAudioTap,
-              let item = currentItem else {
+        guard reloadIfNeeded, !routeDisconnectPending, !isAudioInterrupted,
+              pendingSoftPauseCompletionTrackID == nil, let item = currentItem else {
             return
         }
         // A tone-profile change (e.g. connecting to CarKit) can flip
@@ -3170,16 +3380,29 @@ final class AudioPlayer {
               ) else {
             return
         }
-        if shouldAttachAudioProcessing(
+        let needsTap = shouldAttachAudioProcessing(
             url: url,
             isOffline: loadedOfflineTrackID == currentTrack?.id
-        ) {
+        )
+        let hasTap = item.audioMix?.inputParameters.contains { $0.audioTapProcessor != nil } ?? false
+        guard requiredTap != requiresAudioTap || (hasTap && !needsTap)
+                || (settings.headphoneCrossfeedEnabled && hasTap != needsTap) else { return }
+        if needsTap && !hasTap {
+            // A route may become eligible midway through an existing overlap.
+            if cancelCrossfadePreservingCompletion() {
+                advanceAfterCompletion()
+                return
+            }
             attachAudioProcessing(to: item)
-        } else {
+        } else if hasTap && !needsTap && isPlaying {
             // Setting `audioMix = nil` on a playing item mutes it permanently on iOS.
-            // We must reload the item to safely remove the tap.
+            // Reload while playing; a paused item is reconciled on resume.
             reloadCurrentItemForAudioProcessing()
         }
+    }
+
+    private func itemHasProcessingTap(_ item: AVPlayerItem?) -> Bool {
+        item?.audioMix?.inputParameters.contains { $0.audioTapProcessor != nil } ?? false
     }
 
     private func shouldAttachAudioProcessing(
@@ -3227,10 +3450,24 @@ final class AudioPlayer {
         reloadCurrentItemForAudioProcessing()
     }
 
-    private func cancelCrossfade() {
+    /// Policy/queue edits must not lose a completion notification that arrived
+    /// during overlap; callers apply their new state before advancing.
+    @discardableResult
+    private func cancelCrossfadePreservingCompletion() -> Bool {
+        let shouldAdvance = CrossfadeQueueGuard.shouldAdvanceAfterCancellation(
+            outgoingEnded: outgoingCompletedDuringCrossfade, isPlaying: isPlaying,
+            playbackIntended: playbackIntended, isInterrupted: isAudioInterrupted
+        )
+        cancelCrossfade(clearPendingCompletion: false)
+        return shouldAdvance
+    }
+
+    private func cancelCrossfade(clearPendingCompletion: Bool = true) {
+        if clearPendingCompletion { pendingSoftPauseCompletionTrackID = nil }
         crossfadeTask?.cancel()
         crossfadeTask = nil
         isCrossfading = false
+        outgoingCompletedDuringCrossfade = false
         incomingPreparedTrackID = nil
         if let incoming = incomingPlayer {
             incoming.pause()
@@ -3288,7 +3525,7 @@ final class AudioPlayer {
             userEnabled: crossfadeEnabled,
             currentURL: currentURL,
             nextURL: upcoming.url,
-            requiresAudioTap: equalizer.requiresAudioTap,
+            requiresAudioTap: equalizer.requiresAudioTap || itemHasProcessingTap(player.currentItem),
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             thermalState: ProcessInfo.processInfo.thermalState
         ) else {
@@ -3336,6 +3573,7 @@ final class AudioPlayer {
         incoming.allowsExternalPlayback = false
         let item = takePreloadedPlayback(for: upcoming.track, url: upcoming.url)
             ?? makePlaybackItem(url: upcoming.url, isOffline: upcoming.isOffline)
+        configurePitch(for: item)
         incoming.replaceCurrentItem(with: item)
         incomingPlayer = incoming
         incomingPreparedTrackID = upcoming.track.id
@@ -3349,8 +3587,10 @@ final class AudioPlayer {
             isOffline: Bool
         )
     ) {
-        guard let incoming = incomingPlayer else { return }
+        guard crossfadeEnabled, let incoming = incomingPlayer else { return }
         isCrossfading = true
+        outgoingCompletedDuringCrossfade = false
+        incoming.defaultRate = Float(PlaybackSpeedPolicy.normal)
         incoming.play()
         let fadeDuration = min(settings.crossfadeDuration, max(0.1, duration - elapsedTime))
         let steps = max(8, Int(fadeDuration * 30))
@@ -3367,6 +3607,10 @@ final class AudioPlayer {
             let total = Duration.seconds(fadeDuration)
             while true {
                 guard !Task.isCancelled, self.isCrossfading else { return }
+                guard self.crossfadeEnabled else {
+                    self.applyPlaybackSpeedPreference()
+                    return
+                }
                 let fraction = min(1, max(0, (clock.now - start) / total))
                 self.player.volume = Float(1 - fraction)
                 incoming.volume = Float(fraction)
@@ -3374,6 +3618,10 @@ final class AudioPlayer {
                 try? await Task.sleep(for: .seconds(stepDuration))
             }
             guard !Task.isCancelled, self.isCrossfading else { return }
+            guard self.crossfadeEnabled else {
+                self.applyPlaybackSpeedPreference()
+                return
+            }
             self.commitCrossfade(
                 incoming: incoming,
                 upcoming: upcoming
@@ -3390,6 +3638,13 @@ final class AudioPlayer {
             isOffline: Bool
         )
     ) {
+        let currentUpcoming = upcomingPlayback()
+        guard incomingPlayer === incoming,
+              CrossfadeQueueGuard.targetMatches(capturedIndex: upcoming.index, capturedID: upcoming.track.id,
+                                                 currentIndex: currentUpcoming?.index, currentID: currentUpcoming?.track.id) else {
+            if cancelCrossfadePreservingCompletion() { advanceAfterCompletion() }
+            return
+        }
         let outgoing = player
         outgoing.pause()
         outgoing.volume = 1
@@ -3398,6 +3653,7 @@ final class AudioPlayer {
         incomingPlayer = nil
         incomingPreparedTrackID = nil
         isCrossfading = false
+        outgoingCompletedDuringCrossfade = false
         crossfadeTask = nil
         player.volume = 1
         configurePlayerInstance()
@@ -3428,10 +3684,12 @@ final class AudioPlayer {
             attachAudioProcessing(to: item)
         }
         publishNowPlayingQueue()
+        playbackTimelineRate = nowPlayingRate
         nowPlaying.update(
             track: upcoming.track,
             elapsedTime: elapsedTime,
             rate: nowPlayingRate,
+            defaultRate: Float(settings.playbackSpeed),
             queueCount: queue.count,
             queueIndex: upcoming.index, duration: duration, intendsPlayback: isPlaying
         )
@@ -3531,6 +3789,7 @@ final class AudioPlayer {
     private func publishPlaybackState(force: Bool = false) {
         let second = Int(elapsedTime.rounded(.down))
         let rate = nowPlayingRate
+        if playbackTimelineRate != rate { playbackTimelineRate = rate }
         let timelineChanged = rate != lastNowPlayingRate || duration != lastNowPlayingDuration
         guard NowPlayingDriftPolicy.shouldPublish(
             elapsedSeconds: second,
@@ -3543,13 +3802,16 @@ final class AudioPlayer {
         lastNowPlayingRate = rate
         lastNowPlayingDuration = duration
         nowPlaying.updatePlayback(elapsedTime: elapsedTime, rate: rate,
-                                  duration: duration, intendsPlayback: isPlaying)
+                                  duration: duration, intendsPlayback: isPlaying,
+                                  defaultRate: Float(settings.playbackSpeed))
     }
 
     private func publishPendingTrackMetadata() {
         guard loadedTrackID == nil, let track = currentTrack else { return }
+        playbackTimelineRate = 0
         nowPlaying.update(
             track: track, elapsedTime: elapsedTime, rate: 0,
+            defaultRate: Float(settings.playbackSpeed),
             queueCount: queue.count, queueIndex: currentIndex ?? 0,
             duration: duration, intendsPlayback: false
         )
@@ -4458,6 +4720,7 @@ final class AudioPlayer {
         loadedOfflineTrackID = nil
         updateElapsedTime(0, forceProgressPublish: true)
         duration = currentTrack?.duration ?? 0
+        playbackTimelineRate = 0
         lastPersistedSecond = -1
         lastNowPlayingSecond = -1
         historyStore.stats.commitPending()
@@ -4483,8 +4746,9 @@ final class AudioPlayer {
                 forInterval: max(interval, lastListeningClockInterval)
               ) else { return }
         listenedPlaybackDuration += delta
-        if let track = currentTrack {
-            historyStore.stats.recordListening(seconds: delta, track: track)
+        if let track = currentTrack,
+           let seconds = PlaybackSpeedPolicy.listeningSeconds(mediaDelta: delta, actualRate: Double(player.rate)) {
+            historyStore.stats.recordListening(seconds: seconds, track: track)
         }
         markCurrentTrackListenedIfNeeded()
     }
@@ -4552,6 +4816,7 @@ final class AudioPlayer {
                 track: track,
                 elapsedTime: elapsedTime,
                 rate: 0,
+                defaultRate: Float(settings.playbackSpeed),
                 queueCount: queue.count,
                 queueIndex: currentIndex ?? 0, duration: duration, intendsPlayback: isPlaying
             )

@@ -16,7 +16,10 @@ struct AlbumDetailView: View {
     @State private var actionErrorMessage: String?
     @State private var showsNavTitle = false
     @State private var trackSearchQuery = ""
+    @State private var trackSortOrder: LibraryTrackSortOrder = .library
     @State private var searchRetry = 0
+    @State private var selection = CollectionDetailSelection()
+    @State private var selectionMessage: String?
 
     /// A caller that already loaded the complete album can avoid an empty loading frame.
     init(album: Album, loadedTracks: [Track]? = nil) {
@@ -60,10 +63,42 @@ struct AlbumDetailView: View {
             prompt: L10n.text("collection.search.album")
         )
         .clearsMiniPlayer(includingWhenDockReservesSpace: true)
+        .onChange(of: trackSearchQuery) { _, _ in selection.clear() }
+        .onChange(of: trackSortOrder) { _, _ in selection.clear() }
+        .onChange(of: sessionStore.accountRevision) { _, _ in selection.clear() }
+        .onChange(of: model.revision) { _, _ in selection.clear() }
+        .onDisappear { selection.clear() }
+        .alert(
+            L10n.text("collection.selection.queue"),
+            isPresented: Binding(
+                get: { selectionMessage != nil },
+                set: { if !$0 { selectionMessage = nil } }
+            )
+        ) {
+            Button(L10n.text("action.ok"), role: .cancel) {}
+        } message: {
+            Text(selectionMessage ?? "")
+        }
         .collapsingInlineNavigationTitle(
             displayedTitle,
             isVisible: $showsNavTitle
         )
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if selection.isActive {
+                    CollectionDetailSelectionMenu(
+                        selection: $selection, displayedTracks: visibleTracks,
+                        showMessage: { selectionMessage = $0 }
+                    )
+                    Button(L10n.text("done")) { selection.clear() }
+                } else if !visibleTracks.isEmpty {
+                    Button(L10n.text("select")) {
+                        selection.begin(accountRevision: sessionStore.accountRevision)
+                        Haptics.selection()
+                    }
+                }
+            }
+        }
         .task { await load(force: false) }
         .refreshable { await load(force: true) }
         .alert(
@@ -83,13 +118,17 @@ struct AlbumDetailView: View {
         !CollectionDetailSearchPolicy.normalized(trackSearchQuery).isEmpty
     }
 
+    private var displayPolicy: CollectionDetailDisplayPolicy {
+        CollectionDetailDisplayPolicy(query: trackSearchQuery, sortOrder: trackSortOrder)
+    }
+
     private var visibleTracks: [Track] {
-        CollectionDetailSearchPolicy.matching(model.tracks, query: trackSearchQuery)
+        displayPolicy.visibleTracks(in: model.tracks)
     }
 
     private var searchRequest: CollectionDetailSearchRequest {
         CollectionDetailSearchRequest(
-            query: CollectionDetailSearchPolicy.normalized(trackSearchQuery),
+            display: displayPolicy,
             revision: model.revision,
             retry: searchRetry
         )
@@ -103,7 +142,7 @@ struct AlbumDetailView: View {
     }
 
     private func retrySearchOrPage() {
-        if isSearching {
+        if displayPolicy.requiresAllPages {
             searchRetry += 1
         } else {
             Task { await loadMore() }
@@ -113,9 +152,9 @@ struct AlbumDetailView: View {
     private var albumList: some View {
         let results = visibleTracks
         let source = searchQueueSource
-        let allowsContinuation = CollectionDetailSearchPolicy.allowsContinuation(query: trackSearchQuery)
+        let allowsContinuation = displayPolicy.allowsContinuation
         return List {
-            if !isSearching {
+            if !isSearching && !selection.isActive {
                 Section {
                     albumHeader
                         .listRowBackground(Color.clear)
@@ -124,18 +163,45 @@ struct AlbumDetailView: View {
                         .listRowSeparator(.hidden)
                 }
             }
-            ForEach(results) { track in
-                TrackRow(
-                    track: track,
-                    queue: results,
-                    source: source,
-                    allowsContinuation: allowsContinuation
-                )
-                .listRowBackground(Color.clear)
+            if !selection.isActive && (!results.isEmpty || trackSortOrder != .library) {
+                CollectionDetailSortMenu(order: $trackSortOrder)
+                    .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
                                              bottom: 6, trailing: PremiumLayout.screenPadding))
+                    .listRowSeparator(.hidden)
+            }
+            if trackSortOrder != .library && model.hasMorePages {
+                Text(L10n.text("collection.sort.partial"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                             bottom: 6, trailing: PremiumLayout.screenPadding))
+                    .listRowSeparator(.hidden)
+            }
+            ForEach(results) { track in
+                Group {
+                    if selection.isActive {
+                        CollectionSelectableTrackRow(
+                            track: track, isSelected: selection.contains(track)
+                        ) {
+                            selection.toggle(track)
+                            Haptics.selection()
+                        }
+                    } else {
+                        TrackRow(
+                            track: track,
+                            queue: results,
+                            source: source,
+                            allowsContinuation: allowsContinuation
+                        )
+                    }
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: PremiumLayout.screenPadding,
+                                         bottom: 6, trailing: PremiumLayout.screenPadding))
                 .onAppear {
-                    if !isSearching, model.paginationErrorMessage == nil,
+                    if !displayPolicy.requiresAllPages, model.paginationErrorMessage == nil,
                        track.id == model.tracks.last?.id {
                         Task { await loadMore() }
                     }
@@ -146,9 +212,9 @@ struct AlbumDetailView: View {
                 || (isSearching && results.isEmpty) {
                 CollectionDetailSearchFooter(
                     model: model,
-                    isSearching: isSearching,
+                    isSearching: displayPolicy.requiresAllPages,
                     resultsAreEmpty: results.isEmpty,
-                    searchingTitle: "collection.search.scanning.album",
+                    searchingTitle: isSearching ? "collection.search.scanning.album" : "collection.sort.scanning",
                     loadMore: retrySearchOrPage,
                     retryPage: retrySearchOrPage,
                     reload: { Task { await load(force: true) } }
@@ -164,7 +230,7 @@ struct AlbumDetailView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .task(id: searchRequest) {
-            guard isSearching, sessionStore.accessToken != nil else { return }
+            guard displayPolicy.requiresAllPages, sessionStore.accessToken != nil else { return }
             await model.loadAllForSearch(operation: trackPage)
         }
     }
@@ -342,7 +408,10 @@ struct AlbumDetailView: View {
     }
 
     private var currentSource: QueueSource {
-        .album(title: displayedTitle)
+        let title = trackSortOrder == .library
+            ? displayedTitle
+            : L10n.format("collection.sort.queue", displayedTitle, displayPolicy.sortTitle)
+        return .album(title: title)
     }
 
     private var listenAction: QueueSourcePlaybackAction {
@@ -365,18 +434,21 @@ struct AlbumDetailView: View {
     }
 
     private func playAlbum() {
-        guard let first = model.tracks.first else { return }
+        let tracks = visibleTracks
+        guard let first = tracks.first else { return }
         environment.player.play(
             first,
-            in: model.tracks,
-            source: currentSource
+            in: tracks,
+            source: currentSource,
+            allowsContinuation: displayPolicy.allowsContinuation
         )
     }
 
     private func shuffleAlbum() {
         environment.player.playShuffled(
-            in: model.tracks,
-            source: .album(title: displayedTitle)
+            in: visibleTracks,
+            source: currentSource,
+            allowsContinuation: displayPolicy.allowsContinuation
         )
     }
 
